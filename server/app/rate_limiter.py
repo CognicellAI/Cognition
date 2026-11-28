@@ -1,154 +1,116 @@
-"""Rate limiting implementation for Cognition.
-
-Supports token bucket and sliding window algorithms.
-"""
+"""Bounded token buckets for expensive runtime operations."""
 
 from __future__ import annotations
 
 import asyncio
+import math
 import time
-from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-import structlog
-
 from server.app.exceptions import RateLimitError
+from server.app.storage.common import effective_scope_key
 
-logger = structlog.get_logger(__name__)
 
-
-@dataclass
+@dataclass(frozen=True)
 class RateLimitConfig:
-    """Configuration for rate limiting."""
-
     requests_per_minute: int = 60
-    burst_size: int = 10  # Allow short bursts
+    burst_size: int = 10
     window_seconds: int = 60
+    max_buckets: int = 4096
+
+    def __post_init__(self) -> None:
+        if min(self.requests_per_minute, self.burst_size, self.window_seconds, self.max_buckets) < 1:
+            raise ValueError("Rate limit settings must be positive")
 
 
 class TokenBucket:
-    """Token bucket rate limiter.
-
-    Allows bursts up to burst_size, then enforces steady rate.
-    """
-
     def __init__(self, rate: float, capacity: int):
-        """Initialize token bucket.
-
-        Args:
-            rate: Tokens added per second
-            capacity: Maximum tokens (burst size)
-        """
         self.rate = rate
         self.capacity = capacity
-        self.tokens = capacity
-        self.last_update = time.time()
-        self._lock = asyncio.Lock()
+        self.tokens = float(capacity)
+        self.last_update = time.monotonic()
 
     async def acquire(self) -> bool:
-        """Try to acquire a token.
-
-        Returns:
-            True if token acquired, False otherwise
-        """
-        async with self._lock:
-            now = time.time()
-            elapsed = now - self.last_update
-
-            # Add tokens based on elapsed time
-            self.tokens = int(min(self.capacity, self.tokens + elapsed * self.rate))
-            self.last_update = now
-
-            if self.tokens >= 1:
-                self.tokens -= 1
-                return True
+        now = time.monotonic()
+        self.tokens = min(self.capacity, self.tokens + (now - self.last_update) * self.rate)
+        self.last_update = now
+        if self.tokens < 1:
             return False
+        self.tokens -= 1
+        return True
 
     async def wait_time(self) -> float:
-        """Calculate time until next token available."""
-        async with self._lock:
-            if self.tokens >= 1:
-                return 0.0
-            return (1 - self.tokens) / self.rate
+        return max(0.0, (1 - self.tokens) / self.rate)
+
+    def replenished_at(self) -> float:
+        return self.last_update + (self.capacity - self.tokens) / self.rate
+
+
+SharedDebit = Callable[[str, RateLimitConfig], Awaitable[float]]
 
 
 class RateLimiter:
-    """Rate limiter for WebSocket connections and API endpoints."""
-
-    def __init__(self, config: RateLimitConfig | None = None):
-        """Initialize rate limiter.
-
-        Args:
-            config: Rate limiting configuration
-        """
+    def __init__(self, config: RateLimitConfig | None = None, shared_debit: SharedDebit | None = None):
         self.config = config or RateLimitConfig()
-        self.buckets: dict[str, TokenBucket] = defaultdict(
-            lambda: TokenBucket(
-                rate=self.config.requests_per_minute / 60,
-                capacity=self.config.burst_size,
-            )
-        )
+        self.buckets: dict[str, TokenBucket] = {}
         self._cleanup_task: asyncio.Task | None = None
+        self._shared_debit = shared_debit
 
     async def start(self) -> None:
-        """Start background cleanup task."""
-        self._cleanup_task = asyncio.create_task(self._cleanup_loop())
+        if self._shared_debit is None and self._cleanup_task is None:
+            self._cleanup_task = asyncio.create_task(self._cleanup_loop())
 
     async def stop(self) -> None:
-        """Stop background cleanup task."""
-        if self._cleanup_task:
+        if self._cleanup_task is not None:
             self._cleanup_task.cancel()
-            try:
-                await self._cleanup_task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(self._cleanup_task, return_exceptions=True)
+            self._cleanup_task = None
 
     async def check_rate_limit(self, key: str) -> None:
-        """Check if request is within rate limit.
+        if self._shared_debit is None:
+            wait = await self._local_debit(key)
+        else:
+            wait = await self._shared_debit(key, self.config)
+        if wait > 0:
+            raise RateLimitError("runtime requests", self.config.requests_per_minute, self.config.window_seconds,
+                                 retry_after=max(1, math.ceil(wait)))
 
-        Args:
-            key: Rate limit key (e.g., client_id, session_id, IP)
-
-        Raises:
-            RateLimitError: If rate limit exceeded
-        """
-        bucket = self.buckets[key]
-
-        if not await bucket.acquire():
-            _wait_time = await bucket.wait_time()
-            raise RateLimitError(
-                resource=key,
-                limit=self.config.requests_per_minute,
-                window=self.config.window_seconds,
-            )
+    async def _local_debit(self, key: str) -> float:
+        bucket = self.buckets.get(key)
+        if bucket is None:
+            if len(self.buckets) >= self.config.max_buckets:
+                # Reclaim only fully replenished identities. Rejected requests
+                # never displace a depleted caller or allocate another bucket.
+                now = time.monotonic()
+                earliest = min(self.buckets, key=lambda k: self.buckets[k].replenished_at())
+                wait = self.buckets[earliest].replenished_at() - now
+                if wait > 0:
+                    return wait
+                del self.buckets[earliest]
+            bucket = TokenBucket(self.config.requests_per_minute / 60, self.config.burst_size)
+            self.buckets[key] = bucket
+        if await bucket.acquire():
+            return 0
+        return await bucket.wait_time()
 
     async def _cleanup_loop(self) -> None:
-        """Periodically clean up unused buckets."""
         while True:
-            try:
-                await asyncio.sleep(300)  # Clean up every 5 minutes
-
-                # Remove buckets that haven't been used in 10 minutes
-                cutoff = time.time() - 600
-                keys_to_remove = [
-                    key for key, bucket in self.buckets.items() if bucket.last_update < cutoff
-                ]
-                for key in keys_to_remove:
-                    del self.buckets[key]
-
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                logger.exception("Rate limiter bucket cleanup failed")
+            await asyncio.sleep(300)
+            now = time.monotonic()
+            self.buckets = {key: bucket for key, bucket in self.buckets.items() if bucket.replenished_at() > now}
 
 
-# Global rate limiter instance
+def budget_key(scope: dict[str, str]) -> str:
+    """Unscoped deployments share one budget. Trusted scope partitions scoped deployments."""
+    return effective_scope_key(scope)
+
+
 _rate_limiter: RateLimiter | None = None
 
 
-def get_rate_limiter(config: RateLimitConfig | None = None) -> RateLimiter:
-    """Get or create global rate limiter instance."""
+def get_rate_limiter(config: RateLimitConfig | None = None, shared_debit: SharedDebit | None = None) -> RateLimiter:
     global _rate_limiter
-    if _rate_limiter is None:
-        _rate_limiter = RateLimiter(config)
+    if _rate_limiter is None or config is not None:
+        _rate_limiter = RateLimiter(config, shared_debit)
     return _rate_limiter

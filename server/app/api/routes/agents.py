@@ -318,8 +318,6 @@ async def create_agent(
         raise HTTPException(status_code=412, detail=str(exc)) from exc
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.put("/{name}", response_model=AgentResponse)
@@ -425,8 +423,6 @@ async def update_agent(
         raise HTTPException(status_code=412, detail=str(exc)) from exc
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.delete("/{name}", status_code=204)
@@ -449,5 +445,3 @@ async def delete_agent(
         )
     except ConfigRevisionConflictError as exc:
         raise HTTPException(status_code=412, detail=str(exc)) from exc
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e

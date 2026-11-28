@@ -1,32 +1,11 @@
-"""Agent factory for creating Deep Agents with SandboxBackend support.
-
-This module creates deep agents using settings-driven sandbox backends:
-- Local: CognitionLocalSandboxBackend (development) — shell execution via LocalSandbox
-- Docker: CognitionDockerSandboxBackend (production) — isolated container execution
-- Kubernetes: CognitionKubernetesSandboxBackend (production) — K8s-native sandbox pods
-
-Both backends provide:
-- File operations (ls, read, write, edit) via FilesystemBackend
-- Search operations (glob, grep)
-- Multi-step ReAct loop with automatic tool chaining
-
-Agent Caching:
-Only the compiled agent graph is cached — it is immutable after compilation and safe
-to share across sessions. The sandbox backend is stateful (holds sandbox CR, connection)
-and must be created fresh per session to prevent cross-session termination bugs.
-Use invalidate_agent_cache() or clear_agent_cache() to force recompilation.
-Cache keys are RuntimeContext instances that track which config inputs affect the
-compiled graph, enabling targeted invalidation instead of all-or-nothing clears.
-"""
+"""Compose a fresh Deep Agent graph for the selected sandbox and session."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import importlib
 import json
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -35,6 +14,10 @@ from typing import Any, NamedTuple, cast
 
 import structlog
 from deepagents import create_deep_agent as _create_deep_agent
+
+from server.app.capability_bindings import CapabilityDenied, admit_delegate
+from server.app.declarative import OutputFormat, resolve_output_schema
+from server.app.storage.common import canonical_json_digest
 
 logger = structlog.get_logger(__name__)
 
@@ -52,9 +35,6 @@ from server.app.agent.prompts import SYSTEM_PROMPT  # noqa: E402
 from server.app.agent.sandbox_backend import create_sandbox_backend  # noqa: E402
 from server.app.execution.initialization import bind_runtime_initializer  # noqa: E402
 from server.app.observability import (  # noqa: E402
-    RUNTIME_CACHE_EVICTIONS_TOTAL,
-    RUNTIME_CACHE_LOOKUPS_TOTAL,
-    RUNTIME_CACHE_SIZE,
     SANDBOX_LIFECYCLE_DURATION,
     SANDBOX_LIFECYCLE_TOTAL,
     STRICT_EXECUTION_REJECTIONS_TOTAL,
@@ -122,144 +102,6 @@ class CognitionContext:
         )
 
 
-@dataclass(frozen=True)
-class RuntimeContext:
-    """Tracks which config inputs produced a cached agent graph.
-
-    Replaces the MD5 hash approach. Because the dataclass is frozen and
-    contains only hashable fields, it can be used directly as a dict key.
-    Targeted invalidation is now possible: clearing all entries whose
-    ``scope`` matches a given dict, or whose ``agent_name`` matches.
-    """
-
-    project_path: str
-    model_key: str
-    store_type: str
-    system_prompt: str
-    memory: tuple[str, ...]
-    subagent_count: int
-    async_subagents: tuple[tuple[str, str, str, str], ...]
-    interrupt_on: tuple[tuple[str, str], ...]
-    permissions: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...]
-    response_format: str
-    tool_token_limit_before_evict: int | None
-    context_policy: str
-    excluded_tools: tuple[str, ...]
-    blocked_tools: tuple[str, ...]
-    middleware_count: int
-    tools_count: int
-    sandbox_backend: str
-    sandbox_profile: str
-    sandbox_execution_role_arn: str
-    scope: tuple[tuple[str, str], ...]
-    manifest_digest: str
-    cache_max_entries: int
-    cache_ttl_seconds: float
-
-    @classmethod
-    def from_params(
-        cls,
-        project_path: Path,
-        model: Any,
-        store: Any,
-        system_prompt: str | None,
-        memory: Sequence[str] | None,
-        subagents: Sequence[Any] | None,
-        async_subagents: Sequence[Any] | None,
-        interrupt_on: Mapping[str, Any] | None,
-        permissions: Sequence[Any] | None,
-        response_format: str | type[Any] | None,
-        tool_token_limit_before_evict: int | None,
-        context_policy: Any | None,
-        excluded_tools: Sequence[str] | None,
-        blocked_tools: Sequence[str] | None,
-        middleware: Sequence[Any] | None,
-        tools: Sequence[Any] | None,
-        settings: Settings,
-        scope: dict[str, str] | None,
-        sandbox_profile: str | None = None,
-        sandbox_execution_role_arn: str | None = None,
-        model_cache_key: str | None = None,
-        manifest_digest: str | None = None,
-    ) -> RuntimeContext:
-        return cls(
-            # File routing is resolved from CognitionContext at invocation
-            # time. Never make the per-session host path part of a reusable
-            # compiled graph.
-            project_path="<runtime-sandbox>",
-            model_key=model_cache_key or _model_cache_key(model),
-            store_type=store.__class__.__name__ if store else "None",
-            system_prompt=system_prompt or "default",
-            memory=tuple(sorted(memory)) if memory else (),
-            subagent_count=len(subagents) if subagents else 0,
-            async_subagents=_async_subagents_cache_key(async_subagents),
-            interrupt_on=_mapping_cache_key(interrupt_on),
-            permissions=_permissions_cache_key(permissions),
-            response_format=(
-                response_format
-                if isinstance(response_format, str)
-                else getattr(response_format, "__name__", "None")
-            )
-            if response_format
-            else "None",
-            tool_token_limit_before_evict=tool_token_limit_before_evict,
-            context_policy=_json_cache_key(context_policy),
-            excluded_tools=tuple(sorted(str(tool) for tool in (excluded_tools or []))),
-            blocked_tools=tuple(sorted(str(tool) for tool in (blocked_tools or []))),
-            middleware_count=len(middleware) if middleware else 0,
-            tools_count=len(tools) if tools else 0,
-            sandbox_backend=settings.sandbox_backend,
-            sandbox_profile=sandbox_profile or settings.aws_lambda_microvm_default_profile,
-            sandbox_execution_role_arn=sandbox_execution_role_arn or "",
-            scope=tuple(sorted((scope or {}).items())),
-            manifest_digest=manifest_digest or "",
-            cache_max_entries=settings.agent_cache_max_entries,
-            cache_ttl_seconds=settings.agent_cache_ttl_seconds,
-        )
-
-
-_agent_cache: OrderedDict[RuntimeContext, tuple[float, Any]] = OrderedDict()
-_agent_cache_evictions = 0
-
-
-def _model_cache_key(model: Any) -> str:
-    if model is None:
-        return "None"
-    if isinstance(model, str):
-        return f"str:{model}"
-    type_name = type(model).__name__
-    model_id = (
-        getattr(model, "model_name", None)
-        or getattr(model, "model_id", None)
-        or getattr(model, "model", None)
-    )
-    if model_id:
-        return f"{type_name}:{model_id}"
-    return type_name
-
-
-def _mapping_cache_key(mapping: Mapping[str, Any] | None) -> tuple[tuple[str, str], ...]:
-    if not mapping:
-        return ()
-    return tuple(
-        sorted(
-            (
-                str(key),
-                json.dumps(value, sort_keys=True, default=str),
-            )
-            for key, value in mapping.items()
-        )
-    )
-
-
-def _json_cache_key(value: Any | None) -> str:
-    if value is None:
-        return "None"
-    if hasattr(value, "model_dump"):
-        value = value.model_dump(exclude_none=True)
-    return json.dumps(value, sort_keys=True, default=str)
-
-
 def _async_subagent_dict(async_subagent: Any) -> dict[str, Any]:
     if hasattr(async_subagent, "model_dump"):
         return cast(dict[str, Any], async_subagent.model_dump(exclude_none=True))
@@ -273,30 +115,13 @@ def _async_subagent_dict(async_subagent: Any) -> dict[str, Any]:
     }
 
 
-def _async_subagents_cache_key(
-    async_subagents: Sequence[Any] | None,
-) -> tuple[tuple[str, str, str, str], ...]:
-    if not async_subagents:
-        return ()
-    return tuple(
-        sorted(
-            (
-                str(data.get("name", "")),
-                str(data.get("description", "")),
-                str(data.get("graph_id", "")),
-                str(data.get("url", "")),
-            )
-            for data in (_async_subagent_dict(item) for item in async_subagents)
-        )
-    )
-
-
-def _resolve_async_subagents(async_subagents: Sequence[Any] | None) -> list[dict[str, Any]]:
+def _resolve_async_subagents(async_subagents: Sequence[Any] | None, settings: Settings, scope: dict[str, str]) -> list[dict[str, Any]]:
     if not async_subagents:
         return []
     resolved: list[dict[str, Any]] = []
     for item in async_subagents:
         data = _async_subagent_dict(item)
+        admit_delegate(settings.async_delegate_bindings, data.get("url"), str(data["graph_id"]), scope)
         spec = {
             "name": str(data["name"]),
             "description": str(data["description"]),
@@ -330,24 +155,6 @@ def _permission_dict(permission: Any) -> dict[str, Any]:
     }
 
 
-def _permissions_cache_key(
-    permissions: Sequence[Any] | None,
-) -> tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...]:
-    if not permissions:
-        return ()
-    normalized = []
-    for permission in permissions:
-        data = _permission_dict(permission)
-        normalized.append(
-            (
-                tuple(sorted(str(op) for op in data.get("operations", []))),
-                tuple(sorted(str(path) for path in data.get("paths", []))),
-                str(data.get("mode", "allow")),
-            )
-        )
-    return tuple(sorted(normalized))
-
-
 def _resolve_filesystem_permissions(permissions: Sequence[Any] | None) -> list[Any] | None:
     if not permissions:
         return None
@@ -355,85 +162,6 @@ def _resolve_filesystem_permissions(permissions: Sequence[Any] | None) -> list[A
     from deepagents.middleware.filesystem import FilesystemPermission
 
     return [FilesystemPermission(**_permission_dict(permission)) for permission in permissions]
-
-
-def get_cached_agent(ctx: RuntimeContext) -> Any | None:
-    global _agent_cache_evictions
-    entry = _agent_cache.get(ctx)
-    if entry is None:
-        RUNTIME_CACHE_LOOKUPS_TOTAL.labels(
-            cache="agent_graph",
-            outcome="miss",
-            reason="absent",
-        ).inc()
-        return None
-    created_at, agent = entry
-    if time.monotonic() - created_at > ctx.cache_ttl_seconds:
-        del _agent_cache[ctx]
-        _agent_cache_evictions += 1
-        RUNTIME_CACHE_LOOKUPS_TOTAL.labels(
-            cache="agent_graph",
-            outcome="stale",
-            reason="ttl",
-        ).inc()
-        RUNTIME_CACHE_EVICTIONS_TOTAL.labels(cache="agent_graph", reason="ttl").inc()
-        RUNTIME_CACHE_SIZE.labels(cache="agent_graph").set(len(_agent_cache))
-        return None
-    _agent_cache.move_to_end(ctx)
-    RUNTIME_CACHE_LOOKUPS_TOTAL.labels(
-        cache="agent_graph",
-        outcome="hit",
-        reason="fresh",
-    ).inc()
-    return agent
-
-
-def cache_agent(ctx: RuntimeContext, agent: Any) -> None:
-    global _agent_cache_evictions
-    _agent_cache[ctx] = (time.monotonic(), agent)
-    _agent_cache.move_to_end(ctx)
-    while len(_agent_cache) > ctx.cache_max_entries:
-        _agent_cache.popitem(last=False)
-        _agent_cache_evictions += 1
-        RUNTIME_CACHE_EVICTIONS_TOTAL.labels(cache="agent_graph", reason="capacity").inc()
-    RUNTIME_CACHE_SIZE.labels(cache="agent_graph").set(len(_agent_cache))
-
-
-def invalidate_agent_cache(ctx: RuntimeContext) -> None:
-    if _agent_cache.pop(ctx, None) is not None:
-        RUNTIME_CACHE_EVICTIONS_TOTAL.labels(
-            cache="agent_graph",
-            reason="manual",
-        ).inc()
-    RUNTIME_CACHE_SIZE.labels(cache="agent_graph").set(len(_agent_cache))
-
-
-def invalidate_agent_cache_for_scope(scope: dict[str, str]) -> int:
-    scope_items = tuple(sorted(scope.items()))
-    to_remove = [ctx for ctx in _agent_cache if ctx.scope == scope_items]
-    for ctx in to_remove:
-        del _agent_cache[ctx]
-    if to_remove:
-        RUNTIME_CACHE_EVICTIONS_TOTAL.labels(
-            cache="agent_graph",
-            reason="config_change",
-        ).inc(len(to_remove))
-    RUNTIME_CACHE_SIZE.labels(cache="agent_graph").set(len(_agent_cache))
-    logger.info(
-        "Agent cache cleared on config change",
-        scope_keys=sorted(scope),
-        cleared=len(to_remove),
-    )
-    return len(to_remove)
-
-
-def clear_agent_cache() -> None:
-    _agent_cache.clear()
-    RUNTIME_CACHE_SIZE.labels(cache="agent_graph").set(0)
-
-
-def get_agent_cache_stats() -> dict[str, int]:
-    return {"size": len(_agent_cache), "evictions": _agent_cache_evictions}
 
 
 class CognitionAgentResult(NamedTuple):
@@ -461,7 +189,7 @@ class CognitionAgentParams:
     async_subagents: Sequence[Any] | None = None
     interrupt_on: Mapping[str, Any] | None = None
     permissions: Sequence[Any] | None = None
-    response_format: str | type[Any] | None = None
+    response_format: OutputFormat | type[Any] | None = None
     tool_token_limit_before_evict: int | None = None
     context_policy: Any | None = None
     excluded_tools: Sequence[str] | None = None
@@ -608,7 +336,10 @@ def _inject_subagent_middleware(subagents: list[Any], middleware: list[Any]) -> 
     security_middleware = [
         m
         for m in middleware
-        if isinstance(m, (ToolSecurityMiddleware, CognitionObservabilityMiddleware))
+        if isinstance(m, (
+            ToolSecurityMiddleware, ToolVisibilityMiddleware, TrustedRuntimeContextMiddleware,
+            ToolArgumentValidationMiddleware, CognitionObservabilityMiddleware,
+        ))
     ]
     if not security_middleware:
         return subagents
@@ -619,12 +350,11 @@ def _inject_subagent_middleware(subagents: list[Any], middleware: list[Any]) -> 
             if "graph_id" in s:
                 result.append(s)
                 continue
-            existing = s.get("middleware") or []
-            existing_types = {type(m).__name__ for m in existing}
-            for m in security_middleware:
-                if type(m).__name__ not in existing_types:
-                    existing = list(existing) + [m]
-            result.append({**s, "middleware": existing})
+            # The parent's policy remains authoritative even if a child supplies
+            # a middleware instance of the same class with different settings.
+            inherited_types = tuple(type(m) for m in security_middleware)
+            existing = [m for m in s.get("middleware", []) if not isinstance(m, inherited_types)]
+            result.append({**s, "middleware": [*existing, *security_middleware]})
         else:
             result.append(s)
     return result
@@ -652,14 +382,6 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
         k8s_labels["cognition.io/session"] = sandbox_id
 
     config_store = params.config_store
-    if config_store is None:
-        try:
-            from server.app.api.dependencies import get_config_store
-
-            config_store = get_config_store()
-        except RuntimeError:
-            config_store = None
-
     resolved_sandbox_profile = params.sandbox_profile or settings.aws_lambda_microvm_default_profile
     current_profile = await _resolve_sandbox_profile_config(
         settings=settings,
@@ -678,6 +400,14 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
             )
     else:
         sandbox_profile_config = current_profile
+
+    if sandbox_profile_config is not None:
+        digest = canonical_json_digest(sandbox_profile_config.model_dump(mode="json", exclude={"scope", "source"}))
+        role = params.sandbox_execution_role_arn or sandbox_profile_config.default_execution_role_arn
+        if not any(grant.admits(params.scope or {}) and grant.profile_name == sandbox_profile_config.name
+                   and grant.profile_digest == digest and grant.execution_role_arn == role
+                   for grant in settings.sandbox_bindings):
+            raise CapabilityDenied("Sandbox binding unavailable")
 
     runtime_initializer = None
     if sandbox_profile_config is not None and sandbox_profile_config.runtime_initialization_required:
@@ -729,33 +459,12 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
     agent_skills = [sandbox_backend.skills_root]
 
     routes: dict[str, Any] = {}
-    if config_store is not None:
+    if params.artifact_store is not None:
         from server.app.agent.artifacts_backend import ArtifactBackend
-        from server.app.api.dependencies import get_artifact_store
 
-        reg = getattr(config_store, "config_registry", None)
-        if reg is not None:
-            try:
-                artifact_store = get_artifact_store()
-            except RuntimeError:
-                artifact_store = None
-
-            if artifact_store is not None:
-                artifact_backend = ArtifactBackend(
-                    artifact_store=artifact_store,
-                    scope=params.scope,
-                )
-                routes.update(
-                    {
-                        "/scratch/": artifact_backend,
-                        "/artifacts/": artifact_backend,
-                        "/files/": artifact_backend,
-                        "/contracts/": artifact_backend,
-                        "/evals/": artifact_backend,
-                        "/memories/": artifact_backend,
-                        "/policies/": artifact_backend,
-                    }
-                )
+        artifact_backend = ArtifactBackend(artifact_store=params.artifact_store, scope=params.scope)
+        for path in ("/scratch/", "/artifacts/", "/files/", "/contracts/", "/evals/", "/memories/", "/policies/"):
+            routes[path] = artifact_backend
 
     # Deep Agents 0.7 deliberately accepts only initialized backend instances,
     # not runtime factories. A compiled graph therefore captures its sandbox;
@@ -782,7 +491,7 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
 
     agent_interrupt_on: dict[str, Any]
     agent_permissions: Sequence[Any] | None
-    agent_response_format: str | type[Any] | None = params.response_format
+    agent_response_format: OutputFormat | type[Any] | None = params.response_format
     agent_context_policy = params.context_policy
 
     if params.permissions is not None:
@@ -819,7 +528,7 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
             from server.app.models import PromptConfig
 
             try:
-                prompt = PromptConfig(type=prompt_type, value=prompt_value).get_prompt_text()
+                prompt = PromptConfig(type=prompt_type, value=prompt_value).admitted().get_prompt_text()
             except (FileNotFoundError, RuntimeError):
                 prompt = SYSTEM_PROMPT
         else:
@@ -940,7 +649,7 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
             continue
         spec = {**subagent, "description": subagent.get("description", "")}
         agent_subagents.append(spec)
-    agent_subagents.extend(_resolve_async_subagents(raw_async_subagents))
+    agent_subagents.extend(_resolve_async_subagents(raw_async_subagents, settings, params.scope or {}))
 
     agent_subagents = _inject_subagent_middleware(agent_subagents, agent_middleware)
 
@@ -981,7 +690,7 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
     return result
 
 
-def _runtime_response_format(model: Any, schema: str | type[Any] | None) -> DeepAgentResponseFormat:
+def _runtime_response_format(model: Any, schema: OutputFormat | type[Any] | None) -> DeepAgentResponseFormat:
     """Select tool validation for Bedrock's legacy InvokeModel adapter."""
     resolved = _resolve_response_format(schema)
     if resolved is not None and getattr(model, "_llm_type", None) == "amazon_bedrock_chat":
@@ -991,16 +700,9 @@ def _runtime_response_format(model: Any, schema: str | type[Any] | None) -> Deep
     return resolved
 
 
-def _resolve_response_format(response_format: str | type[Any] | None) -> type[Any] | None:
+def _resolve_response_format(
+    response_format: OutputFormat | type[Any] | None,
+) -> dict[str, Any] | type[Any] | None:
     if response_format is None or isinstance(response_format, type):
         return response_format
-
-    module_path, _, attr = response_format.rpartition(".")
-    if not module_path or not attr:
-        raise ValueError("response_format must be a dotted Python path to a Pydantic model class")
-
-    module = importlib.import_module(module_path)
-    resolved = getattr(module, attr)
-    if not isinstance(resolved, type):
-        raise TypeError(f"response_format must resolve to a class, got: {response_format}")
-    return resolved
+    return resolve_output_schema(response_format)

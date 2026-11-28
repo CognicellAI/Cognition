@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from server.app.declarative import OutputFormat
+
 
 class SessionStatus(StrEnum):
     """Session lifecycle status enumeration.
@@ -155,6 +157,19 @@ class PromptConfig(BaseModel):
     type: Literal["file", "inline", "mlflow"] = "file"
     value: str = "system"
 
+    def admitted(self) -> PromptConfig:
+        """Resolve a builder-visible prompt name using deployment-owned bindings."""
+        from server.app.settings import get_settings
+
+        if self.type == "inline":
+            return self
+        settings = get_settings()
+        registry = (settings.registered_file_prompts if self.type == "file"
+                    else settings.registered_mlflow_prompts)
+        if self.value not in registry:
+            raise ValueError("Unknown registered prompt")
+        return PromptConfig(type=self.type, value=registry[self.value])
+
     def get_prompt_text(self, prompts_dir: str = ".cognition/prompts") -> str:
         """Resolve prompt configuration to actual text.
 
@@ -180,6 +195,10 @@ class PromptConfig(BaseModel):
                 path = Path(prompts_dir) / self.value
             if not path.exists():
                 raise FileNotFoundError(f"Prompt file not found: {path}")
+            root = Path(prompts_dir).resolve()
+            path = path.resolve()
+            if not path.is_relative_to(root):
+                raise ValueError("Prompt file must be inside the configured prompt directory")
             return path.read_text()
 
         elif self.type == "mlflow":
@@ -227,7 +246,7 @@ class SessionConfig(BaseModel):
     temperature: float | None = None
     max_tokens: int | None = None
     recursion_limit: int | None = None
-    response_format: str | None = None
+    response_format: OutputFormat | None = None
     system_prompt: str | None = None  # Kept for backward compatibility
 
 

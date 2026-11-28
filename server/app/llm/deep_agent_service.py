@@ -71,6 +71,7 @@ from server.app.agent.runtime import (
     _resolve_middleware as _resolve_single_middleware,
 )
 from server.app.agent.usage import ProviderUsageAggregator
+from server.app.declarative import OutputFormat
 from server.app.exceptions import LLMProviderConfigError
 from server.app.observability import (
     CONTEXT_EVENT_COUNT,
@@ -194,27 +195,8 @@ def _model_cache_key_from_resolved(
 
 
 def _resolve_middleware(specs: list[str | dict[str, Any]]) -> list[Any]:
-    """Resolve a list of middleware specs to instantiated middleware objects.
-
-    Wraps ``_resolve_single_middleware`` from runtime.py, filtering out any
-    specs that fail to resolve (with a warning already logged by the inner
-    function).
-
-    Args:
-        specs: List of middleware specs — each is either a well-known name
-            (``"tool_retry"``, ``"tool_call_limit"``, ``"pii"``,
-            ``"human_in_the_loop"``), a dotted class path, or a dict with
-            a ``"name"`` key plus optional constructor kwargs.
-
-    Returns:
-        List of successfully resolved middleware instances.
-    """
-    resolved = []
-    for spec in specs:
-        instance = _resolve_single_middleware(spec)
-        if instance is not None:
-            resolved.append(instance)
-    return resolved
+    """Build admitted middleware or fail the entire Agent definition."""
+    return [_resolve_single_middleware(spec) for spec in specs]
 
 
 @dataclass
@@ -225,8 +207,8 @@ class ResolvedAgentConfig:
     memory: list[str] | None = None
     interrupt_on: dict[str, Any] | None = None
     permissions: list[Any] | None = None
-    middleware: list[Any] | None = None
-    response_format: str | None = None
+    middleware: list[MiddlewareSpec] | None = None
+    response_format: OutputFormat | None = None
     tool_token_limit_before_evict: int | None = None
     context_policy: Any | None = None
     sandbox_profile: str | None = None
@@ -442,24 +424,10 @@ class DeepAgentStreamingService:
 
     def _get_runtime_resolver(self) -> RuntimeResolver:
         if self._runtime_resolver is None:
-            try:
-                from server.app.api.dependencies import get_runtime_resolver
-
-                self._runtime_resolver = get_runtime_resolver()
-            except RuntimeError:
-                self._runtime_resolver = RuntimeResolver(
-                    config_store=self._get_config_store(), settings=self.settings
-                )
+            self._runtime_resolver = RuntimeResolver(config_store=self._config_store, settings=self.settings)
         return self._runtime_resolver
 
     def _get_config_store(self) -> ConfigStore | None:
-        if self._config_store is None:
-            try:
-                from server.app.api.dependencies import get_config_store
-
-                self._config_store = get_config_store()
-            except RuntimeError:
-                pass
         return self._config_store
 
     async def _resolve_agent_config(

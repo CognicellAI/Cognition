@@ -47,7 +47,6 @@ dependencies = [
     "typer>=0.12.0",
     "rich>=13.0.0",
     # File watching
-    "watchdog>=6.0.0",
     # Observability
     "opentelemetry-api>=1.28.0",
     "opentelemetry-sdk>=1.28.0",
@@ -124,7 +123,6 @@ all = [
 cognition = "server.app.cli:main"
 cognition-server = "server.app.cli:main"
 cognition-cli = "client.cli.main:main"
-cognition-client = "client.tui.app:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -268,7 +266,6 @@ module = [
     "psycopg",
     "psycopg.*",
     "psycopg_pool",
-    "watchdog.*",
     "yaml",
 ]
 ignore_missing_imports = true

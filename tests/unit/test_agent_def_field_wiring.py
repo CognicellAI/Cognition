@@ -527,7 +527,7 @@ class TestStructuredOutputAndContextControls:
         agent_def = AgentDefinition(
             name="test-agent",
             system_prompt="test",
-            response_format="tests.fixtures.schemas.CodeReviewResult",
+            response_format={"type": "object", "title": "CodeReviewResult"},
         )
         mock_def_registry = MagicMock()
         mock_def_registry.get = MagicMock(return_value=agent_def)
@@ -537,7 +537,7 @@ class TestStructuredOutputAndContextControls:
 
         params = _get_params(create_agent_mock)
         assert params is not None
-        assert params.response_format == "tests.fixtures.schemas.CodeReviewResult"
+        assert params.response_format == {"type": "object", "title": "CodeReviewResult"}
 
     @pytest.mark.asyncio
     async def test_session_response_format_overrides_agent_definition(self):
@@ -545,14 +545,14 @@ class TestStructuredOutputAndContextControls:
         from server.app.agent.definition import AgentDefinition
 
         session = _make_session()
-        session.config.response_format = "tests.fixtures.schemas.SessionResult"
+        session.config.response_format = {"type": "object", "title": "SessionResult"}
         mock_runtime = _make_mock_runtime(DoneEvent())
         patches = _base_patches(mock_runtime, session)
 
         agent_def = AgentDefinition(
             name="test-agent",
             system_prompt="test",
-            response_format="tests.fixtures.schemas.AgentResult",
+            response_format={"type": "object", "title": "AgentResult"},
         )
         mock_def_registry = MagicMock()
         mock_def_registry.get = MagicMock(return_value=agent_def)
@@ -562,7 +562,7 @@ class TestStructuredOutputAndContextControls:
 
         params = _get_params(create_agent_mock)
         assert params is not None
-        assert params.response_format == "tests.fixtures.schemas.SessionResult"
+        assert params.response_format == {"type": "object", "title": "SessionResult"}
 
     @pytest.mark.asyncio
     async def test_tool_token_limit_before_evict_passed_to_create_cognition_agent(self):

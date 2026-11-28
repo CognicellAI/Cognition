@@ -180,7 +180,7 @@ async def test_delete_task_data_is_terminal_exact_scope_and_task_local(
             run_id=f"run-{task_id}",
             session_id="context-1",
             thread_id="thread-1",
-            status=RunStatus.ACTIVE,
+            status=RunStatus.DONE if task_id == "expired" else RunStatus.ACTIVE,
             effective_scope=scope,
             task_id=task_id,
         )

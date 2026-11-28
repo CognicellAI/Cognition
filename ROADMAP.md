@@ -1,5 +1,17 @@
 # Cognition Roadmap
 
+## Runtime hardening implementation
+
+In progress on the integration branch, based on upstream `f096674`. The [proposal sequence](docs/proposals/index.md#hardening-implementation-order) records migration plans, dependencies, and acceptance cases. Delivery estimates are relative, with M representing a bounded subsystem change and L a change spanning persistence or execution backends.
+
+| Priority and work | Layers | Effort | Acceptance |
+| --- | --- | --- | --- |
+| P0 configuration authority | 1, 4–6 | L | Typed configuration at write and run, bound credentials, exact writes and preflight |
+| P0 atomic run lifecycle | 2, 4, 6 | L | Native and A2A retry, contention, rollback and prior data upgrade across SQL engines |
+| P1 child and sandbox isolation | 2–4 | L | Delegated restrictions, bounded execution and transfers, confirmed release and scoped state |
+| P1 replica coordination | 2, 4, 6 | L | Two-process OAuth, reconnect, abort, budget and invalidation acceptance on PostgreSQL |
+| P1 adapter and release cleanup | 2–7 | M | Installed wheel commands, chart, migrations and A2A TCK |
+
 ## MCP transport resilience
 
 - Category: bug fix, Layer 4 Agent runtime.

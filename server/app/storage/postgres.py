@@ -8,6 +8,9 @@ pooling for high-performance concurrent access.
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from copy import copy
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -34,6 +37,7 @@ from server.app.models import (
     TaskStatus,
     ToolCall,
 )
+from server.app.rate_limiter import RateLimitConfig
 from server.app.storage._checkpoint_telemetry import observe_checkpointer
 from server.app.storage.backend import StorageBackend
 from server.app.storage.common import (
@@ -106,6 +110,58 @@ class PostgresStorageBackend:
             max_pool=max_pool_size,
         )
 
+    _transaction_connection: asyncpg.Connection | None = None
+
+    @asynccontextmanager
+    async def _connection(self) -> AsyncIterator[asyncpg.Connection]:
+        if self._transaction_connection is not None:
+            yield self._transaction_connection
+            return
+        if self._pool is None:
+            raise RuntimeError("PostgreSQL storage has not been initialized")
+        async with self._pool.acquire() as connection:
+            yield connection
+
+    @asynccontextmanager
+    async def transaction(self, scope: dict[str, str]) -> AsyncIterator[PostgresStorageBackend]:
+        if self._transaction_connection is not None:
+            yield self
+            return
+        async with self._connection() as connection, connection.transaction():
+            # New contexts do not yet have a row to lock. Serialize lifecycle
+            # admission by scope, including same-key retries with generated IDs.
+            lock_id = int.from_bytes(bytes.fromhex(effective_scope_key(scope))[:8], "big", signed=True)
+            await connection.execute("SELECT pg_advisory_xact_lock($1::bigint)", lock_id)
+            view = copy(self)
+            view._transaction_connection = connection
+            yield view
+
+    async def debit_rate_budget(self, key: str, config: RateLimitConfig) -> float:
+        """Debit once against DB time. Serialize capacity checks and new identities."""
+        rate = config.requests_per_minute / 60
+        async with self._connection() as conn, conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(1720293, 1)")
+            now = float(await conn.fetchval("SELECT extract(epoch FROM clock_timestamp())::double precision"))
+            row = await conn.fetchrow("SELECT tokens, debited_at FROM rate_budgets WHERE subject=$1", key)
+            if row is None:
+                await conn.execute("DELETE FROM rate_budgets WHERE replenished_at <= $1", now)
+                if await conn.fetchval("SELECT count(*) FROM rate_budgets") >= config.max_buckets:
+                    first = await conn.fetchval("SELECT min(replenished_at) FROM rate_budgets")
+                    return max(0.001, first - now)
+                tokens = float(config.burst_size)
+            else:
+                tokens = min(config.burst_size, row["tokens"] + max(0, now - row["debited_at"]) * rate)
+            if tokens < 1:
+                return (1 - tokens) / rate
+            remaining = tokens - 1
+            await conn.execute(
+                """INSERT INTO rate_budgets (subject, tokens, debited_at, replenished_at) VALUES ($1,$2,$3,$4)
+                   ON CONFLICT(subject) DO UPDATE SET tokens=excluded.tokens, debited_at=excluded.debited_at,
+                   replenished_at=excluded.replenished_at""",
+                key, remaining, now, now + (config.burst_size - remaining) / rate,
+            )
+            return 0
+
     async def initialize(self) -> None:
         """Initialize the database schema from centralized schema definitions."""
         from sqlalchemy.ext.asyncio import create_async_engine
@@ -143,7 +199,7 @@ class PostgresStorageBackend:
         )
 
         # Create tables
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             try:
                 await conn.execute(
                     "ALTER TABLE sessions ADD COLUMN metadata JSONB DEFAULT '{}'::jsonb"
@@ -250,6 +306,8 @@ class PostgresStorageBackend:
         scopes: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
         workspace_path: str | None = None,
+        idempotency_key: str | None = None,
+        request_digest: str | None = None,
     ) -> Session:
         """Create a new session."""
         now = now_utc()
@@ -278,14 +336,14 @@ class PostgresStorageBackend:
         }
 
         try:
-            async with self._pool.acquire() as conn:
+            async with self._connection() as conn:
                 await conn.execute(
                     """
                     INSERT INTO sessions (
                         id, workspace_path, title, thread_id, status,
                         scopes, scope_key, metadata, config, message_count, agent_name,
-                        created_at, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                        created_at, updated_at, idempotency_key, request_digest
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                     """,
                     session.id,
                     session.workspace_path,
@@ -300,6 +358,8 @@ class PostgresStorageBackend:
                     session.agent_name,
                     now,
                     now,
+                    idempotency_key,
+                    request_digest,
                 )
         except asyncpg.UniqueViolationError as exc:
             raise SessionAlreadyExistsError(session_id) from exc
@@ -312,13 +372,25 @@ class PostgresStorageBackend:
 
         return session
 
+    async def get_session_by_idempotency_key(
+        self, scope: dict[str, str], key: str
+    ) -> tuple[Session, str | None] | None:
+        async with self._connection() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM sessions WHERE scope_key = $1 AND idempotency_key = $2",
+                effective_scope_key(scope), key,
+            )
+            if row is not None:
+                return self._row_to_session(row), row["request_digest"]
+        return None
+
     async def get_session(
         self,
         session_id: str,
         effective_scope: dict[str, str] | None = None,
     ) -> Session | None:
         """Get a session only at the exact effective scope."""
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(
                 "SELECT * FROM sessions WHERE id = $1 AND scope_key = $2",
                 session_id,
@@ -337,7 +409,7 @@ class PostgresStorageBackend:
     ) -> list[Session]:
         """List all sessions."""
         sessions = []
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             exact_scope = filter_scopes or {}
             query = "SELECT * FROM sessions WHERE scope_key = $1"
             params: list[Any] = [effective_scope_key(exact_scope)]
@@ -433,7 +505,7 @@ class PostgresStorageBackend:
         param_idx += 1
         params.append(effective_scope_key(effective_scope))
 
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             result = await conn.execute(
                 f"UPDATE sessions SET {', '.join(updates)} "
                 f"WHERE id = ${param_idx - 1} AND scope_key = ${param_idx} AND status != 'expired'",
@@ -453,7 +525,7 @@ class PostgresStorageBackend:
     ) -> None:
         """Update the message count for a session."""
         now = now_utc()
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             await conn.execute(
                 """
                 UPDATE sessions 
@@ -472,7 +544,7 @@ class PostgresStorageBackend:
         effective_scope: dict[str, str] | None = None,
     ) -> bool:
         """Delete a session."""
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             result = await conn.execute(
                 "DELETE FROM sessions WHERE id = $1 AND scope_key = $2",
                 session_id,
@@ -496,7 +568,7 @@ class PostgresStorageBackend:
         from server.app.storage.retention import validate_retention_scan
 
         validate_retention_scan(before, limit)
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             rows = await conn.fetch(
                 "SELECT * FROM sessions WHERE updated_at <= $1 AND id > $2 "
                 "AND status IN ('idle','done','failed','aborted','inactive','error','expired') "
@@ -508,7 +580,7 @@ class PostgresStorageBackend:
         self, session_id: str, scope: dict[str, str], before: str
     ) -> Session | None:
         """Lock the parent row before checking children to serialize with admission."""
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with self._connection() as conn, conn.transaction():
             row = await conn.fetchrow(
                 "SELECT * FROM sessions WHERE id=$1 AND scope_key=$2 FOR UPDATE",
                 session_id, effective_scope_key(scope),
@@ -533,7 +605,7 @@ class PostgresStorageBackend:
     async def purge_retention_session(self, session_id: str, scope: dict[str, str]) -> bool:
         """Remove expired runtime rows after content/checkpoint cleanup."""
         key = effective_scope_key(scope)
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with self._connection() as conn, conn.transaction():
             row = await conn.fetchrow(
                 "SELECT id FROM sessions WHERE id=$1 AND scope_key=$2 AND status='expired' FOR UPDATE",
                 session_id, key,
@@ -590,7 +662,7 @@ class PostgresStorageBackend:
             metadata=metadata,
         )
 
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with self._connection() as conn, conn.transaction():
             await self._assert_session_writable(conn, session_id, effective_scope)
             await conn.execute(
                 """
@@ -634,7 +706,7 @@ class PostgresStorageBackend:
 
         projected_messages = project_checkpoint_messages(session_id, checkpoint_messages)
 
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             async with conn.transaction():
                 try:
                     await self._assert_session_writable(conn, session_id, effective_scope)
@@ -686,7 +758,7 @@ class PostgresStorageBackend:
         effective_scope: dict[str, str] | None = None,
     ) -> Message | None:
         """Get a message after an exact-scoped session join."""
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT messages.* FROM messages
@@ -710,7 +782,7 @@ class PostgresStorageBackend:
         """Get messages for a session with pagination."""
         if await self.get_session(session_id, effective_scope) is None:
             return [], 0
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             # Get total count
             total_row = await conn.fetchrow(
                 "SELECT COUNT(*) FROM messages WHERE session_id = $1",
@@ -745,7 +817,7 @@ class PostgresStorageBackend:
         """List all messages for a session."""
         if await self.get_session(session_id, effective_scope) is None:
             return []
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             rows = await conn.fetch(
                 """
                 SELECT * FROM messages 
@@ -764,7 +836,7 @@ class PostgresStorageBackend:
         """Delete all messages for a session."""
         if await self.get_session(session_id, effective_scope) is None:
             return 0
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             result = await conn.execute(
                 "DELETE FROM messages WHERE session_id = $1",
                 session_id,
@@ -802,7 +874,7 @@ class PostgresStorageBackend:
             idempotency_key=idempotency_key,
             metadata=metadata,
         )
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with self._connection() as conn, conn.transaction():
             await self._assert_session_writable(conn, session_id, effective_scope)
             await conn.execute(
                 """
@@ -841,7 +913,7 @@ class PostgresStorageBackend:
         if agent_name is not None:
             query += " AND agent_name = $3"
             params.append(agent_name)
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(query, *params)
         if row is None:
             return None
@@ -855,7 +927,7 @@ class PostgresStorageBackend:
         idempotency_key: str,
     ) -> RuntimeTask | None:
         """Get a task by its exact agent/scope idempotency namespace."""
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT * FROM runtime_tasks
@@ -902,7 +974,7 @@ class PostgresStorageBackend:
         page_size = max(1, min(limit, 1000))
         query += f" ORDER BY created_at DESC, id DESC LIMIT ${param_index}"
         params.append(page_size + 1)
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             rows = await conn.fetch(query, *params)
         tasks = [self._row_to_task(row) for row in rows]
         tasks = [task for task in tasks if task.effective_scope == effective_scope]
@@ -960,7 +1032,7 @@ class PostgresStorageBackend:
         param_index += 1
         where_status = param_index
         params.append(current.status.value)
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             result = await conn.execute(
                 f"""
                 UPDATE runtime_tasks SET {", ".join(updates)}
@@ -979,7 +1051,7 @@ class PostgresStorageBackend:
         if current is None or not TaskStatus.is_terminal(current.status):
             return False
         scope_key = effective_scope_key(effective_scope)
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with self._connection() as conn, conn.transaction():
             await conn.execute(
                 "DELETE FROM session_events WHERE task_id = $1 AND scope_key = $2",
                 task_id,
@@ -1045,7 +1117,7 @@ class PostgresStorageBackend:
             updated_at=now.isoformat(),
             task_id=task_id,
         )
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with self._connection() as conn, conn.transaction():
             await self._assert_session_writable(conn, session_id, effective_scope)
             await conn.execute(
                 """
@@ -1090,7 +1162,7 @@ class PostgresStorageBackend:
         effective_scope: dict[str, str] | None = None,
     ) -> SessionRun | None:
         """Get a run by ID only at the exact scope."""
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(
                 "SELECT * FROM session_runs WHERE id = $1 AND scope_key = $2",
                 run_id,
@@ -1107,7 +1179,7 @@ class PostgresStorageBackend:
         effective_scope: dict[str, str] | None = None,
     ) -> SessionRun | None:
         """Get an existing run by session and idempotency key."""
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT * FROM session_runs
@@ -1129,7 +1201,7 @@ class PostgresStorageBackend:
         effective_scope: dict[str, str] | None = None,
     ) -> list[SessionRun]:
         """List runs for a session, newest first."""
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             rows = await conn.fetch(
                 """
                 SELECT * FROM session_runs
@@ -1155,7 +1227,7 @@ class PostgresStorageBackend:
             RunStatus.STALLED.value,
             RunStatus.ABORTING.value,
         ]
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT * FROM session_runs
@@ -1235,7 +1307,7 @@ class PostgresStorageBackend:
         params.append(run_id)
         param_idx += 1
         params.append(effective_scope_key(effective_scope))
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with self._connection() as conn, conn.transaction():
             try:
                 await self._assert_session_writable(conn, run.session_id, effective_scope)
             except ValueError:
@@ -1266,7 +1338,7 @@ class PostgresStorageBackend:
             task_id = run.task_id if run is not None else None
         if await self.get_run(run_id, effective_scope) is None:
             raise ValueError("Run not found at exact event scope")
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             async with conn.transaction():
                 await self._assert_session_writable(conn, session_id, effective_scope)
                 scope_lock = f"{effective_scope_key(effective_scope)}:{session_id}"
@@ -1383,7 +1455,7 @@ class PostgresStorageBackend:
             param_idx += 1
         query += f" ORDER BY sequence ASC LIMIT ${param_idx}"
         params.append(limit)
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             rows = await conn.fetch(query, *params)
             return [self._row_to_event(row) for row in rows]
 
@@ -1461,7 +1533,7 @@ class PostgresStorageBackend:
         """Check backend health status."""
         try:
             if self._pool:
-                async with self._pool.acquire() as conn:
+                async with self._connection() as conn:
                     await conn.fetchval("SELECT 1")
                 return {
                     "status": "healthy",

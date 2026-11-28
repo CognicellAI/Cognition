@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 
 import structlog
@@ -43,8 +43,6 @@ from server.app.api.routes import (
     sessions,
 )
 from server.app.exceptions import RateLimitError
-from server.app.file_watcher import WorkspaceWatcher
-from server.app.models import SessionStatus
 from server.app.observability import setup_logging, setup_metrics, setup_tracing
 from server.app.rate_limiter import RateLimitConfig, get_rate_limiter
 from server.app.session_manager import initialize_session_manager
@@ -57,14 +55,15 @@ from server.version import VERSION
 
 logger = structlog.get_logger(__name__)
 
-# Global file watcher instance
-file_watcher: WorkspaceWatcher | None = None
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan context manager."""
-    global file_watcher
+    async with AsyncExitStack() as resources:
+        await _initialize_runtime(app, resources)
+        yield
+
+
+async def _initialize_runtime(app: FastAPI, resources: AsyncExitStack) -> None:
 
     settings = get_settings()
     setup_logging(
@@ -76,13 +75,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # Initialize storage backend
     storage_backend = create_storage_backend(settings)
+    resources.push_async_callback(storage_backend.close)
     await storage_backend.initialize()
+    rate_limiter = get_rate_limiter(
+        RateLimitConfig(
+            requests_per_minute=settings.rate_limit_per_minute,
+            burst_size=settings.rate_limit_burst,
+            max_buckets=settings.rate_limit_max_buckets,
+        ),
+        shared_debit=getattr(storage_backend, "debit_rate_budget", None),
+    )
+    resources.push_async_callback(rate_limiter.stop)
+    await rate_limiter.start()
     set_storage_backend_dep(storage_backend)
     logger.info("Storage backend initialized")
 
     from server.app.storage.factory import create_mcp_oauth_state_repository
 
     mcp_oauth_state_repository = create_mcp_oauth_state_repository(settings)
+    resources.push_async_callback(mcp_oauth_state_repository.close)
     await mcp_oauth_state_repository.initialize()
     set_mcp_oauth_state_repository(mcp_oauth_state_repository)
     logger.info("MCP OAuth state repository initialized")
@@ -90,6 +101,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from server.app.storage.factory import create_mcp_readiness_repository
 
     mcp_readiness_repository = create_mcp_readiness_repository(settings)
+    resources.push_async_callback(mcp_readiness_repository.close)
     await mcp_readiness_repository.initialize()
     set_mcp_readiness_repository(mcp_readiness_repository)
     logger.info("MCP readiness repository initialized")
@@ -100,12 +112,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         settings=settings,
         repository=mcp_oauth_state_repository,
     )
+    resources.push_async_callback(mcp_oauth_flow_coordinator.close)
     set_mcp_oauth_flow_coordinator(mcp_oauth_flow_coordinator)
 
     # Initialize ConfigRegistry
     from server.app.storage.factory import create_config_dispatcher, create_config_registry
 
     config_registry = create_config_registry(settings)
+    if hasattr(config_registry, "close"):
+        resources.push_async_callback(config_registry.close)
     if hasattr(config_registry, "initialize_schema"):
         await config_registry.initialize_schema()
     logger.info("ConfigRegistry initialized")
@@ -143,6 +158,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from server.app.storage.factory import create_artifact_store
 
     artifact_store = create_artifact_store(settings)
+    if hasattr(artifact_store, "close"):
+        resources.push_async_callback(artifact_store.close)
     if hasattr(artifact_store, "initialize"):
         await artifact_store.initialize()
     set_artifact_store(artifact_store)
@@ -156,6 +173,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Initialize ConfigChangeDispatcher and wire hot-reload subscribers
     dispatcher = create_config_dispatcher(settings)
     dispatcher.subscribe(config_store.on_config_change)
+    resources.push_async_callback(dispatcher.stop)
     await dispatcher.start()
     logger.info("ConfigChangeDispatcher started")
 
@@ -175,6 +193,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         mcp_oauth_repository=mcp_oauth_state_repository,
         mcp_readiness_repository=mcp_readiness_repository,
     )
+    resources.push_async_callback(session_agent_manager.close)
     set_session_agent_manager_dep(session_agent_manager)
     logger.info("SessionAgentManager initialized")
 
@@ -190,6 +209,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             from server.app.protocols.a2a.routes import mount_a2a_routes
 
             await mount_a2a_routes(
+                rate_limiter=rate_limiter,
                 app=app,
                 settings=settings,
                 config_store=config_store,
@@ -228,22 +248,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             logger.error("K8s sandbox validation failed", error=str(e))
             raise
 
-    # Set up file watcher for hot-reload
-    try:
-        file_watcher = WorkspaceWatcher()
-
-        # Watch middleware directory
-        middleware_path = settings.workspace_path / ".cognition" / "middleware"
-
-        # Create directories if they don't exist
-        middleware_path.mkdir(parents=True, exist_ok=True)
-
-        file_watcher.watch_middleware(str(middleware_path))
-        file_watcher.start()
-        logger.info("File watcher started", watched_paths=["middleware"])
-    except Exception as e:
-        logger.warning("Failed to start file watcher", error_type=type(e).__name__)
-
     setup_tracing(
         endpoint=settings.otel_endpoint,
         app=app,
@@ -265,42 +269,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         port=settings.metrics_port,
         enabled=settings.metrics_enabled,
     )
-    rate_limiter = get_rate_limiter(
-        RateLimitConfig(
-            requests_per_minute=settings.rate_limit_per_minute,
-            burst_size=settings.rate_limit_burst,
-        )
-    )
-    await rate_limiter.start()
     logger.info(
         "Server configuration",
         otel_enabled=settings.otel_enabled,
         metrics_enabled=settings.metrics_enabled,
         persistence_backend=settings.persistence_backend,
     )
-    yield
-    logger.info("Shutting down Cognition server")
-
-    # Stop file watcher
-    if file_watcher:
-        file_watcher.stop()
-        logger.info("File watcher stopped")
-
-    await rate_limiter.stop()
-
-    # Stop ConfigChangeDispatcher
-    await dispatcher.stop()
-    logger.info("ConfigChangeDispatcher stopped")
-
-    # Close storage backend connections
-    await session_agent_manager.close()
-    if storage_backend:
-        await storage_backend.close()
-    await mcp_oauth_flow_coordinator.close()
-    await mcp_oauth_state_repository.close()
-    await mcp_readiness_repository.close()
-    logger.info("Server shutdown complete")
-
 
 app = FastAPI(
     title="Cognition",
@@ -334,21 +308,12 @@ app.include_router(mcp_oauth.router)
 
 
 @app.get("/health", response_model=HealthStatus, tags=["health"])
-async def health_check(
-    storage_backend: StorageBackend = Depends(get_storage_backend_dep),  # noqa: B008
-) -> HealthStatus:
-    """Health check endpoint."""
-    sessions_list = await storage_backend.list_sessions()
-    active_sessions = sum(
-        1
-        for session in sessions_list
-        if not SessionStatus.is_terminal(getattr(session, "status", "active"))
-    )
-
+async def health_check() -> HealthStatus:
+    """Report process liveness without hydrating session records."""
     return HealthStatus(
         status="healthy",
         version=VERSION,
-        active_sessions=active_sessions,
+        active_sessions=None,
         circuit_breakers=[],
         timestamp=datetime.now(UTC),
     )
@@ -381,7 +346,8 @@ async def rate_limit_exception_handler(request: Request, exc: RateLimitError) ->
     )
     return JSONResponse(
         status_code=429,
-        content={"detail": f"Rate limit exceeded: {exc.message}"},
+        content={"detail": "Rate limit exceeded"},
+        headers={"Retry-After": str(exc.retry_after)},
     )
 
 

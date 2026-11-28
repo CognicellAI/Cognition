@@ -10,7 +10,6 @@ from fastapi import HTTPException
 
 from server.app.agent.cognition_agent import (
     CognitionAgentParams,
-    clear_agent_cache,
     create_cognition_agent,
 )
 from server.app.agent.mcp_client import McpServerConfig
@@ -108,7 +107,6 @@ async def test_mcp_is_rejected_when_outbound_transport_disabled(tmp_path) -> Non
 async def test_strict_agent_does_not_inject_host_browser_search_or_inspection(
     tmp_path,
 ) -> None:
-    clear_agent_cache()
     with patch(
         "server.app.agent.cognition_agent.create_deep_agent",
         return_value=AsyncMock(),
@@ -116,14 +114,12 @@ async def test_strict_agent_does_not_inject_host_browser_search_or_inspection(
         await create_cognition_agent(_strict_agent_params(tmp_path))
     _, kwargs = create.call_args
     assert kwargs["tools"] == []
-    clear_agent_cache()
 
 
 @pytest.mark.asyncio
 async def test_deep_agents_v07_graph_is_not_cached_across_sandboxed_runs(
     tmp_path,
 ) -> None:
-    clear_agent_cache()
     first_sandbox = MagicMock(skills_root="/workspace/skills")
     second_sandbox = MagicMock(skills_root="/workspace/skills")
     graph = object()
@@ -164,7 +160,6 @@ async def test_deep_agents_v07_graph_is_not_cached_across_sandboxed_runs(
     assert second.agent is graph
     assert create.call_args_list[0].kwargs["backend"] is first_sandbox
     assert create.call_args_list[1].kwargs["backend"] is second_sandbox
-    clear_agent_cache()
 
 
 class _FakeDockerExecution:

@@ -493,7 +493,7 @@ class SqliteConfigRegistry:
                 f"Expected revision {expected_revision}, found {current_revision}"
             )
         revision = (current_revision or 0) + 1
-        await conn.execute(
+        write = await conn.execute(
             """
             INSERT INTO config_entities (
                 entity_type, name, scope, scope_key, definition, revision,
@@ -507,6 +507,8 @@ class SqliteConfigRegistry:
                           definition_digest=excluded.definition_digest,
                           source=excluded.source,
                           updated_at=excluded.updated_at
+            WHERE config_entities.entity_type NOT IN ('provider', 'sandbox_profile')
+               OR config_entities.source <> 'file' OR excluded.source = 'file'
             """,
             (
                 entity_type,
@@ -521,6 +523,8 @@ class SqliteConfigRegistry:
                 now,
             ),
         )
+        if write.rowcount == 0:
+            raise ConfigRevisionConflictError("Configuration is deployment-managed")
         await self._record_change(conn, entity_type, name, scope, "upsert")
         await conn.commit()
         return AgentConfigRecord(
@@ -551,7 +555,8 @@ class SqliteConfigRegistry:
         if existing is None or _scope_from_json(existing["scope"]) != exact_scope:
             return False
         cursor = await conn.execute(
-            "DELETE FROM config_entities WHERE entity_type=? AND name=? AND scope_key=?",
+            """DELETE FROM config_entities WHERE entity_type=? AND name=? AND scope_key=?
+               AND (entity_type NOT IN ('provider', 'sandbox_profile') OR source <> 'file')""",
             (entity_type, name, scope_key),
         )
         deleted = bool(cursor.rowcount > 0)
@@ -1143,6 +1148,8 @@ class PostgresConfigRegistry:
                                   definition_digest=EXCLUDED.definition_digest,
                                   source=EXCLUDED.source,
                                   updated_at=EXCLUDED.updated_at
+                    WHERE config_entities.entity_type NOT IN ('provider', 'sandbox_profile')
+                       OR config_entities.source <> 'file' OR EXCLUDED.source = 'file'
                     """
                 )
                 row = await self._fetch_one(
@@ -1193,6 +1200,7 @@ class PostgresConfigRegistry:
                 """
                 DELETE FROM config_entities
                 WHERE entity_type=%s AND name=%s AND scope_key=%s AND scope=%s
+                  AND (entity_type NOT IN ('provider', 'sandbox_profile') OR source <> 'file')
                 """,
                 (
                     entity_type,
@@ -1726,6 +1734,9 @@ class MemoryConfigRegistry:
     ) -> AgentConfigRecord:
         key = self._key(entity_type, name, scope)
         existing = self._records.get(key)
+        if (entity_type in {"provider", "sandbox_profile"} and existing is not None
+                and existing.source == "file" and source != "file"):
+            raise ConfigRevisionConflictError("Configuration is deployment-managed")
         record = AgentConfigRecord(
             name=name,
             scope=scope,
@@ -1743,6 +1754,8 @@ class MemoryConfigRegistry:
     def _delete(self, entity_type: str, name: str, scope: dict[str, str] | None) -> bool:
         key = self._key(entity_type, name, scope or {})
         if key not in self._store:
+            return False
+        if entity_type in {"provider", "sandbox_profile"} and self._records[key].source == "file":
             return False
         del self._store[key]
         self._records.pop(key, None)

@@ -58,7 +58,7 @@ async def test_alembic_upgrade_head_creates_runtime_task_schema(tmp_path: Path) 
             artifact_columns = {str(row[1]) async for row in cursor}
 
     assert version is not None
-    assert version[0] == "007"
+    assert version[0] == "009"
     assert "runtime_tasks" in tables
     assert "task_id" in run_columns
     assert {"scope_key", "agent_revision", "runtime_manifest", "manifest_digest"} <= run_columns
@@ -313,7 +313,7 @@ async def test_v013_migration_backfills_scope_keys_and_manifests(
         ) as cursor:
             config_row = await cursor.fetchone()
 
-    assert version == ("007",)
+    assert version == ("009",)
     assert session_scope_key == (expected_scope_key,)
     assert run_row == (
         expected_scope_key,
@@ -469,7 +469,7 @@ async def test_v014_migration_normalizes_persisted_agent_definitions(
         ).fetchone()
 
     assert version is not None
-    assert version[0] == "007"
+    assert version[0] == "009"
     assert json.loads(rows["rc4-agent"]["definition"]) == expected_rc4
     assert rows["rc4-agent"]["revision"] == 5
     assert rows["rc4-agent"]["definition_digest"] == canonical_json_digest(expected_rc4)

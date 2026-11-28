@@ -27,6 +27,8 @@ from pydantic import (
     model_serializer,
 )
 
+from server.app.declarative import MiddlewareSpec, OutputFormat
+
 logger = structlog.get_logger(__name__)
 
 A2UICatalogName = Literal["basic"]
@@ -472,8 +474,8 @@ class AgentDefinition(BaseModel):
     async_subagents: list[AsyncSubagentConfig] = Field(default_factory=list)
     interrupt_on: dict[str, HumanInTheLoopConfig] = Field(default_factory=dict)
     permissions: list[FilesystemPermissionConfig] = Field(default_factory=list)
-    response_format: str | None = Field(default=None)
-    middleware: list[str | dict[str, Any]] = Field(default_factory=list)
+    response_format: OutputFormat | None = Field(default=None)
+    middleware: list[MiddlewareSpec] = Field(default_factory=list)
     mcp: AgentMcpConfig = Field(default_factory=AgentMcpConfig)
     publication: PublicationPolicy | None = None
 

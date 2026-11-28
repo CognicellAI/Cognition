@@ -36,6 +36,8 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
+from server.app.storage.config_store import ConfigStore
+from server.app.storage.artifact_store import ArtifactStore
 from server.app.agent.cognition_agent import CognitionAgentParams, create_cognition_agent
 from server.app.agent.definition import AgentDefinition
 from server.app.observability import (
@@ -1422,74 +1424,25 @@ class DeepAgentRuntime:
         return self._checkpointer
 
 
-def _resolve_middleware(mw_spec: str | dict[str, Any]) -> Any | None:
-    """Resolve middleware from string path or dict spec.
+def _resolve_middleware(mw_spec: str | dict[str, Any]) -> Any:
+    """Construct one of the declarative middleware types admitted by the runtime."""
+    from langchain.agents.middleware import (
+        HumanInTheLoopMiddleware,
+        PIIMiddleware,
+        ToolCallLimitMiddleware,
+        ToolRetryMiddleware,
+    )
 
-    Supports well-known upstream middleware names:
-    - tool_retry -> ToolRetryMiddleware
-    - tool_call_limit -> ToolCallLimitMiddleware
-    - pii -> PIIMiddleware
-    - human_in_the_loop -> HumanInTheLoopMiddleware
+    from server.app.declarative import middleware_options
 
-    Unknown names fall back to dotted import path resolution.
-
-    Args:
-        mw_spec: Middleware specification (string path or dict with name and kwargs)
-
-    Returns:
-        Instantiated middleware or None if resolution failed
-    """
-    import structlog
-
-    logger = structlog.get_logger(__name__)
-
-    # Handle dict spec: {"name": "...", "max_retries": 3, ...}
-    if isinstance(mw_spec, dict):
-        name = mw_spec.get("name", "")
-        kwargs = {k: v for k, v in mw_spec.items() if k != "name"}
-    else:
-        name = mw_spec
-        kwargs = {}
-
-    # Well-known upstream middleware mappings
-    upstream_middleware: dict[str, tuple[str, str]] = {
-        "tool_retry": ("langchain.agents.middleware", "ToolRetryMiddleware"),
-        "tool_call_limit": ("langchain.agents.middleware", "ToolCallLimitMiddleware"),
-        "pii": ("langchain.agents.middleware", "PIIMiddleware"),
-        "human_in_the_loop": ("langchain.agents.middleware", "HumanInTheLoopMiddleware"),
+    name, options = middleware_options(mw_spec)
+    factories: dict[str, Any] = {
+        "tool_retry": ToolRetryMiddleware,
+        "tool_call_limit": ToolCallLimitMiddleware,
+        "pii": PIIMiddleware,
+        "human_in_the_loop": HumanInTheLoopMiddleware,
     }
-
-    try:
-        if name == "summarization_tool":
-            from deepagents.middleware.summarization import create_summarization_tool_middleware
-
-            return create_summarization_tool_middleware(**kwargs)
-
-        if name in upstream_middleware:
-            # Import upstream middleware
-            module_path, class_name = upstream_middleware[name]
-            module = __import__(module_path, fromlist=[class_name])
-            mw_class = getattr(module, class_name)
-            return mw_class(**kwargs)
-        else:
-            # Fall back to dotted import path resolution
-            parts = name.split(".")
-            if len(parts) < 2:
-                logger.warning(f"Invalid middleware path: {name}")
-                return None
-
-            module_path = ".".join(parts[:-1])
-            class_name = parts[-1]
-            module = __import__(module_path, fromlist=[class_name])
-            mw_class = getattr(module, class_name)
-            return mw_class(**kwargs)
-
-    except ImportError as e:
-        logger.warning(f"Failed to import middleware: {name}", error=str(e))
-        return None
-    except Exception as e:
-        logger.warning(f"Failed to instantiate middleware: {name}", error=str(e))
-        return None
+    return factories[name](**options)
 
 
 async def create_agent_runtime(
@@ -1498,6 +1451,9 @@ async def create_agent_runtime(
     thread_id: str | None = None,
     settings: Settings | None = None,
     checkpointer: BaseCheckpointSaver | None = None,
+    config_store: ConfigStore | None = None,
+    artifact_store: ArtifactStore | None = None,
+    scope: dict[str, str] | None = None,
 ) -> DeepAgentRuntime:
     """Create an AgentRuntime from an AgentDefinition.
 
@@ -1542,6 +1498,9 @@ async def create_agent_runtime(
     # Create the Deep Agent
     result = await create_cognition_agent(
         CognitionAgentParams(
+            config_store=config_store,
+            artifact_store=artifact_store,
+            scope=scope,
             project_path=workspace_path,
             system_prompt=definition.system_prompt,
             publication_policy=definition.publication,

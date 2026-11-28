@@ -17,6 +17,13 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from server.app.capability_bindings import (
+    AsyncDelegateBinding,
+    McpBinding,
+    ProviderBinding,
+    SandboxBinding,
+)
+
 
 class McpWorkloadTokenExchangeProfile(BaseModel):
     """Deployment-owned OAuth token-exchange profile for MCP transport."""
@@ -212,8 +219,9 @@ class Settings(BaseSettings):
     )
 
     # Rate limiting settings
-    rate_limit_per_minute: int = Field(default=60, alias="COGNITION_RATE_LIMIT_PER_MINUTE")
-    rate_limit_burst: int = Field(default=10, alias="COGNITION_RATE_LIMIT_BURST")
+    rate_limit_per_minute: int = Field(default=60, ge=1, alias="COGNITION_RATE_LIMIT_PER_MINUTE")
+    rate_limit_max_buckets: int = Field(default=4096, ge=1, alias="COGNITION_RATE_LIMIT_MAX_BUCKETS")
+    rate_limit_burst: int = Field(default=10, ge=1, alias="COGNITION_RATE_LIMIT_BURST")
 
     # Observability settings
     otel_enabled: bool = Field(
@@ -390,6 +398,20 @@ class Settings(BaseSettings):
         alias="COGNITION_MCP_OUTBOUND_TRANSPORT_ENABLED",
         description="Explicitly permit remote MCP transport for Agent-owned MCP servers.",
     )
+    provider_bindings: dict[str, ProviderBinding] = Field(default_factory=dict, alias="COGNITION_PROVIDER_BINDINGS")
+    mcp_bindings: list[McpBinding] = Field(default_factory=list, alias="COGNITION_MCP_BINDINGS")
+    sandbox_bindings: list[SandboxBinding] = Field(default_factory=list, alias="COGNITION_SANDBOX_BINDINGS")
+    async_delegate_bindings: list[AsyncDelegateBinding] = Field(default_factory=list, alias="COGNITION_ASYNC_DELEGATE_BINDINGS")
+    registered_file_prompts: dict[str, str] = Field(
+        default_factory=lambda: {"system": "system.md"}, alias="COGNITION_REGISTERED_FILE_PROMPTS"
+    )
+    registered_mlflow_prompts: dict[str, str] = Field(
+        default_factory=dict, alias="COGNITION_REGISTERED_MLFLOW_PROMPTS"
+    )
+    registered_response_formats: dict[str, dict[str, Any]] = Field(
+        default_factory=dict, alias="COGNITION_REGISTERED_RESPONSE_FORMATS"
+    )
+
     mcp_allowed_origins: list[str] = Field(
         default_factory=list,
         alias="COGNITION_MCP_ALLOWED_ORIGINS",

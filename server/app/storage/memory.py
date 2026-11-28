@@ -6,6 +6,10 @@ and development purposes. Data is not persisted across restarts.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from copy import copy, deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -58,6 +62,9 @@ class MemoryStorageBackend:
             workspace_path: Absolute path to the workspace directory.
         """
         self.workspace_path = Path(workspace_path).resolve()
+        self._transaction_lock = asyncio.Lock()
+        self._transaction_view = False
+        self._session_requests: dict[tuple[str, str], tuple[str, str | None]] = {}
         self._sessions: dict[str, Session] = {}
         self._messages: dict[str, Message] = {}
         self._tasks: dict[str, RuntimeTask] = {}
@@ -72,6 +79,40 @@ class MemoryStorageBackend:
             workspace=str(self.workspace_path),
         )
 
+    @asynccontextmanager
+    async def transaction(self, scope: dict[str, str]) -> AsyncIterator[MemoryStorageBackend]:
+        if self._transaction_view:
+            yield self
+            return
+        async with self._transaction_lock:
+            view = copy(self)
+            view._transaction_view = True
+            tables = ("_session_requests", "_sessions", "_runs", "_tasks", "_events", "_event_sequences", "_messages")
+            originals = {table: deepcopy(getattr(self, table)) for table in tables}
+            for table, rows in originals.items():
+                setattr(view, table, deepcopy(rows))
+            yield view
+
+            # Commit only changed rows so unrelated direct storage operations
+            # survive. Validate every change before publishing the first one.
+            missing = object()
+            changes = []
+            for table, original in originals.items():
+                current = getattr(self, table)
+                staged = getattr(view, table)
+                for key in original.keys() | staged.keys():
+                    old, new = original.get(key, missing), staged.get(key, missing)
+                    if new == old:
+                        continue
+                    if current.get(key, missing) != old:
+                        raise RuntimeError("Concurrent memory storage write")
+                    changes.append((current, key, new))
+            for current, key, new in changes:
+                if new is missing:
+                    current.pop(key)
+                else:
+                    current[key] = new
+
     async def initialize(self) -> None:
         """Initialize the backend (no-op for memory)."""
         logger.info(
@@ -81,6 +122,7 @@ class MemoryStorageBackend:
 
     async def close(self) -> None:
         """Close all connections (no-op for memory)."""
+        self._session_requests.clear()
         self._sessions.clear()
         self._messages.clear()
         self._tasks.clear()
@@ -101,6 +143,8 @@ class MemoryStorageBackend:
         scopes: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
         workspace_path: str | None = None,
+        idempotency_key: str | None = None,
+        request_digest: str | None = None,
     ) -> Session:
         """Create a new session."""
         if session_id in self._sessions:
@@ -116,6 +160,11 @@ class MemoryStorageBackend:
             metadata=metadata,
         )
 
+        if idempotency_key:
+            key = (effective_scope_key(scopes), idempotency_key)
+            if key in self._session_requests:
+                raise SessionAlreadyExistsError(session_id)
+            self._session_requests[key] = session_id, request_digest
         self._sessions[session_id] = session
 
         logger.info(
@@ -125,6 +174,15 @@ class MemoryStorageBackend:
         )
 
         return session
+
+    async def get_session_by_idempotency_key(
+        self, scope: dict[str, str], key: str
+    ) -> tuple[Session, str | None] | None:
+        record = self._session_requests.get((effective_scope_key(scope), key))
+        if record:
+            session_id, digest = record
+            return self._sessions[session_id], digest
+        return None
 
     async def get_session(
         self,
@@ -212,6 +270,7 @@ class MemoryStorageBackend:
     ) -> bool:
         """Delete a session."""
         if await self.get_session(session_id, effective_scope) is not None:
+            self._session_requests = {key: record for key, record in self._session_requests.items() if record[0] != session_id}
             del self._sessions[session_id]
             # Also delete associated messages
             self._messages = {k: v for k, v in self._messages.items() if v.session_id != session_id}

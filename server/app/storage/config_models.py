@@ -22,6 +22,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from server.app.agent.definition import AsyncSubagentConfig, ContextPolicy
+from server.app.declarative import OutputFormat
 
 PROVIDER_TYPES = {
     "openai",
@@ -554,7 +555,7 @@ class GlobalAgentDefaults(BaseModel):
     async_subagents: list[AsyncSubagentConfig] = Field(default_factory=list)
     interrupt_on: dict[str, Any] = Field(default_factory=dict)
     permissions: list[dict[str, Any]] = Field(default_factory=list)
-    response_format: str | None = Field(default=None)
+    response_format: OutputFormat | None = Field(default=None)
     tool_token_limit_before_evict: int | None = Field(default=None, gt=0)
     context_policy: ContextPolicy | None = Field(default=None)
     recursion_limit: int = Field(default=1000, gt=0)

@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -51,6 +51,7 @@ from server.app.agent.mcp_resilience import (
     is_transient_transport_failure,
 )
 from server.app.agent.mcp_transport import install_server_notification_stream_compatibility
+from server.app.capability_bindings import CapabilityDenied, McpBinding, admit_mcp
 from server.app.settings import McpWorkloadTokenExchangeProfile, Settings
 from server.app.storage.mcp_oauth import McpOAuthStateRepository
 from server.app.storage.mcp_readiness import (
@@ -181,6 +182,30 @@ def _ensure_mcp_origin_allowed(config: McpServerConfig, settings: Settings) -> N
         raise McpTransportPolicyError(config.name, "origin_not_allowed")
 
 
+def admitted_mcp_binding(
+    settings: Settings, url: str, kind: str, credential: str | None, scope: dict[str, str]
+) -> McpBinding:
+    if not settings.mcp_outbound_transport_enabled:
+        raise CapabilityDenied("MCP outbound transport disabled")
+    if _origin_from_url(url) not in {_origin_from_url(item) for item in settings.mcp_allowed_origins}:
+        raise CapabilityDenied("MCP origin unavailable")
+    return admit_mcp(settings.mcp_bindings, url, kind, credential, scope)
+
+
+def mcp_request_guard(binding: McpBinding) -> Callable[[httpx.Request], Awaitable[None]]:
+    target = httpx.URL(binding.url)
+    oauth_origins = {_origin_from_url(origin) for origin in binding.oauth_origins}
+
+    async def check(request: httpx.Request) -> None:
+        if request.url == target:
+            return
+        if binding.auth_type == "mcp_oauth" and _origin_from_url(str(request.url)) in oauth_origins:
+            return
+        raise CapabilityDenied("MCP destination unavailable")
+
+    return check
+
+
 class McpToolInfo(BaseModel):
     """Information about an MCP tool, including upstream annotations."""
 
@@ -206,9 +231,20 @@ def mcp_config_to_connection(
     settings: Settings,
     oauth_repository: McpOAuthStateRepository | None = None,
 ) -> CognitionStreamableHttpConnection:
+    credential = getattr(config.auth, "env", None) or getattr(config.auth, "profile", None)
+    try:
+        binding = admitted_mcp_binding(settings, config.url, config.auth.type, credential, config.effective_scope)
+    except CapabilityDenied as exc:
+        raise McpTransportPolicyError(config.name, "binding_unavailable") from exc
+
+    def client_factory(**kwargs: Any) -> httpx.AsyncClient:
+        return httpx.AsyncClient(**kwargs, follow_redirects=False,
+                                 event_hooks={"request": [mcp_request_guard(binding)]})
+
     if isinstance(config.auth, McpNoAuthConfig):
         return {
             "transport": "streamable_http",
+            "httpx_client_factory": client_factory,
             "url": config.url,
             "server_notification_stream": config.server_notification_stream,
         }
@@ -219,6 +255,7 @@ def mcp_config_to_connection(
             raise McpTransportAuthenticationError(config.name, exc.category) from exc
         return {
             "transport": "streamable_http",
+            "httpx_client_factory": client_factory,
             "url": config.url,
             "auth": static_auth,
             "server_notification_stream": config.server_notification_stream,
@@ -240,6 +277,7 @@ def mcp_config_to_connection(
             raise McpTransportAuthenticationError(config.name, exc.category) from exc
         return {
             "transport": "streamable_http",
+            "httpx_client_factory": client_factory,
             "url": config.url,
             "headers": headers,
             "auth": workload_auth,
@@ -258,6 +296,7 @@ def mcp_config_to_connection(
             raise McpTransportAuthenticationError(config.name, exc.category) from exc
         return {
             "transport": "streamable_http",
+            "httpx_client_factory": client_factory,
             "url": config.url,
             "auth": oauth_auth,
             "server_notification_stream": config.server_notification_stream,

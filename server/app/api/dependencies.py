@@ -22,7 +22,7 @@ from fastapi import Depends, Request
 
 from server.app.agent.resolver import RuntimeResolver
 from server.app.api.scoping import SessionScope, create_scope_dependency
-from server.app.rate_limiter import RateLimiter, get_rate_limiter
+from server.app.rate_limiter import RateLimiter, budget_key, get_rate_limiter
 from server.app.settings import Settings, get_settings
 from server.app.storage.config_store import ConfigStore
 
@@ -181,6 +181,13 @@ def get_scope_dep(
         header_name = f"x-cognition-scope-{key.replace('_', '-')}"
         headers[key] = request.headers.get(header_name)
     return create_scope_dependency(settings)(**headers)
+
+
+async def debit_runtime_request(
+    scope: SessionScope = Depends(get_scope_dep),
+    limiter: RateLimiter = Depends(get_rate_limiter_dep),
+) -> None:
+    await limiter.check_rate_limit(budget_key(scope.get_all()))
 
 
 __all__ = [

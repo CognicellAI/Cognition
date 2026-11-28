@@ -45,6 +45,9 @@ async def setup_storage_backend():
     )
     from server.app.storage.mcp_readiness import MemoryMcpReadinessRepository
 
+    from server.app.rate_limiter import get_rate_limiter, RateLimitConfig
+    get_rate_limiter(RateLimitConfig())
+
     with tempfile.TemporaryDirectory() as tmpdir:
         storage = SqliteStorageBackend(
             connection_string=f"{tmpdir}/test.db",

@@ -60,7 +60,9 @@ async def register_sandbox_profile(
     scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
 ) -> SandboxProfileResponse:
     """Register or replace a sandbox profile in the current scope."""
-    effective_scope = scope.get_all() or body.scope or {}
+    effective_scope = scope.get_all()
+    if "scope" in body.model_fields_set and body.scope != effective_scope:
+        raise HTTPException(status_code=400, detail="Conflicting configuration scope")
     existing = await config_store.get_sandbox_profile(body.name, effective_scope or None)
     if existing is not None and existing.source == "file":
         raise HTTPException(
@@ -92,7 +94,7 @@ async def register_sandbox_profile(
             extra=body.extra,
         )
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail="Invalid sandbox profile") from exc
     await config_store.upsert_sandbox_profile(profile)
     return _to_response(profile)
 
@@ -120,7 +122,7 @@ async def update_sandbox_profile(
     """Partially update an API-registered sandbox profile."""
     effective_scope = scope.get_all() or None
     existing = await config_store.get_sandbox_profile(name, effective_scope)
-    if existing is None:
+    if existing is None or existing.scope != scope.get_all():
         raise HTTPException(status_code=404, detail=f"Sandbox profile '{name}' not found")
     if existing.source == "file":
         raise HTTPException(
@@ -170,7 +172,7 @@ async def update_sandbox_profile(
             extra=updates.get("extra", existing.extra),
         )
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail="Invalid sandbox profile") from exc
     await config_store.upsert_sandbox_profile(profile)
     return _to_response(profile)
 

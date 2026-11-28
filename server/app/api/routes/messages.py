@@ -79,7 +79,7 @@ from server.app.observability import (
     set_span_attributes,
     storage_backend_label,
 )
-from server.app.rate_limiter import RateLimiter
+from server.app.rate_limiter import RateLimiter, budget_key
 from server.app.runtime_projection import (
     ActiveRunConflictError,
     RuntimeProjectionService,
@@ -1454,15 +1454,7 @@ async def send_message(
     - `error`: Error occurred
     - `done`: Stream complete
     """
-    # Check rate limit
-    # Use scope-based key if scoping is enabled, otherwise use IP
-    if settings.scoping_enabled and not scope.is_empty():
-        rate_limit_key = f"session:{session_id}:scope:{scope.get_all()}"
-    else:
-        client_ip = http_request.client.host if http_request.client else "unknown"
-        rate_limit_key = f"session:{session_id}:ip:{client_ip}"
-
-    await rate_limiter.check_rate_limit(rate_limit_key)
+    await rate_limiter.check_rate_limit(budget_key(scope.get_all()))
 
     callback_origin = (
         _approved_callback_origin(str(request.callback_url), settings)

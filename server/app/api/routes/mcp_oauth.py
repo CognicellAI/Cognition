@@ -14,6 +14,7 @@ from server.app.agent.mcp_oauth_flow import (
     McpOAuthFlowView,
 )
 from server.app.api.dependencies import (
+    debit_runtime_request,
     get_config_store,
     get_mcp_oauth_flow_coordinator,
     get_scope_dep,
@@ -39,6 +40,7 @@ class McpOAuthAuthorizationResponse(BaseModel):
 @router.post(
     "/agents/{agent_name}/servers/{server_alias}/authorizations",
     response_model=McpOAuthAuthorizationResponse,
+    dependencies=[Depends(debit_runtime_request)],
 )
 async def begin_mcp_oauth_authorization(
     agent_name: str,
@@ -70,7 +72,7 @@ async def begin_mcp_oauth_authorization(
     return _response(view)
 
 
-@router.post("/callback", response_model=McpOAuthAuthorizationResponse)
+@router.post("/callback", response_model=McpOAuthAuthorizationResponse, dependencies=[Depends(debit_runtime_request)])
 async def complete_mcp_oauth_authorization(
     request: Request,
     scope: SessionScope = Depends(get_scope_dep),  # noqa: B008

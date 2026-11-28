@@ -682,7 +682,6 @@ dependencies = [
     { name = "structlog" },
     { name = "typer" },
     { name = "uvicorn", extra = ["standard"] },
-    { name = "watchdog" },
     { name = "websockets" },
 ]
 
@@ -836,7 +835,6 @@ requires-dist = [
     { name = "structlog", specifier = ">=24.4.0" },
     { name = "typer", specifier = ">=0.12.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
-    { name = "watchdog", specifier = ">=6.0.0" },
     { name = "websockets", specifier = ">=13.0" },
 ]
 provides-extras = ["all", "aws-lambda-microvms", "bedrock", "deploy", "dev", "docs", "k8s", "openai", "s3", "test"]

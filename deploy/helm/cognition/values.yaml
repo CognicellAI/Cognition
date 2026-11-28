@@ -8,7 +8,8 @@ namespace:
   name: cognition
 
 # Number of replicas for the Cognition server
-replicaCount: 3
+# Independent replicas require the distributed protocol acceptance suite.
+replicaCount: 1
 
 image:
   # GitHub Container Registry image

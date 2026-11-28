@@ -27,6 +27,7 @@ from fastapi.responses import StreamingResponse
 from server.app.agent.resolver import RuntimeResolver
 from server.app.agent.task_runtime import AgentTaskRuntime, ContinueTask, TaskExecution
 from server.app.api.dependencies import (
+    debit_runtime_request,
     get_artifact_store,
     get_config_store,
     get_scope_dep,
@@ -74,6 +75,7 @@ from server.app.session_manager import build_session_workspace_path, ensure_sess
 from server.app.settings import Settings
 from server.app.storage.artifact_store import ArtifactStore
 from server.app.storage.backend import StorageBackend
+from server.app.storage.common import canonical_json_digest
 from server.app.storage.config_store import ConfigStore
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
@@ -224,6 +226,7 @@ async def _get_scoped_session(
     responses={
         400: {"model": ErrorResponse, "description": "Bad request"},
     },
+    dependencies=[Depends(debit_runtime_request)],
 )
 async def create_session(
     request: SessionCreate,
@@ -246,36 +249,35 @@ async def create_session(
     if not await config_store.is_valid_primary(request.agent_name, effective_scope):
         raise _unprocessable_entity(f"Invalid or unknown agent: {request.agent_name}")
 
-    # Idempotency: return existing session if idempotency_key matches
-    if request.idempotency_key:
-        existing = await _find_session_by_idempotency_key(
-            store, request.idempotency_key, scope.get_all()
+    scope_values = scope.get_all()
+    request_digest = canonical_json_digest(request.model_dump(mode="json"))
+    async with store.transaction(scope_values) as tx:
+        if request.idempotency_key:
+            existing = await tx.get_session_by_idempotency_key(scope_values, request.idempotency_key)
+            if existing is not None:
+                previous, digest = existing
+                if previous.agent_name != request.agent_name or (digest and digest != request_digest):
+                    raise HTTPException(status_code=409, detail="Session key already used for a different request")
+                return SessionResponse.from_core(previous)
+
+        session_id = str(uuid.uuid4())
+        workspace_path = build_session_workspace_path(settings, session_id)
+        ensure_session_workspace_path(workspace_path)
+        session = await tx.create_session(
+            session_id=session_id,
+            thread_id=str(uuid.uuid4()),
+            config=SessionConfig(),
+            title=request.title,
+            scopes=scope_values,
+            agent_name=request.agent_name,
+            metadata={
+                **{k: v for k, v in (request.metadata or {}).items() if k != "idempotency_key"},
+                **({"idempotency_key": request.idempotency_key} if request.idempotency_key else {}),
+            },
+            workspace_path=workspace_path,
+            idempotency_key=request.idempotency_key,
+            request_digest=request_digest,
         )
-        if existing is not None:
-            return SessionResponse.from_core(existing)
-
-    session_id = str(uuid.uuid4())
-    thread_id = str(uuid.uuid4())  # For LangGraph checkpointing
-    workspace_path = build_session_workspace_path(settings, session_id)
-    ensure_session_workspace_path(workspace_path)
-
-    # Provider/model/system_prompt are resolved from ConfigStore at message-send
-    # time (scope-aware). SessionConfig is intentionally sparse at creation.
-    config = SessionConfig()
-
-    session = await store.create_session(
-        session_id=session_id,
-        thread_id=thread_id,
-        config=config,
-        title=request.title,
-        scopes=scope.get_all(),
-        agent_name=request.agent_name,
-        metadata={
-            **(request.metadata or {}),
-            **({"idempotency_key": request.idempotency_key} if request.idempotency_key else {}),
-        },
-        workspace_path=workspace_path,
-    )
 
     # Register session with Agent manager
     agent_manager.register_session(session_id, workspace_path)
@@ -445,6 +447,52 @@ async def get_session_run(
     return SessionRunResponse.from_core(run)
 
 
+@router.get("/{session_id}/runs/{run_id}/events/stream", response_class=StreamingResponse)
+async def stream_run_events(
+    session_id: str,
+    run_id: str,
+    request: Request,
+    after_sequence: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+    visibility: Literal["builder", "end_user"] = "builder",
+    scope: SessionScope = Depends(get_scope_dep),
+    store: StorageBackend = Depends(get_storage_backend_dep),
+) -> StreamingResponse:
+    """Tail retained events at one visibility using an exclusive database sequence."""
+    session = await _get_scoped_session(session_id, store, scope)
+    run = await store.get_run(run_id, session.scopes)
+    if run is None or run.session_id != session.id:
+        raise HTTPException(status_code=404, detail="Run unavailable")
+    header = request.headers.get("last-event-id")
+    if header is not None:
+        if not header.isascii() or not header.isdigit() or len(header) > 19 or int(header) > 2**63-1:
+            raise HTTPException(status_code=400, detail="Invalid durable event sequence")
+        after_sequence = int(header)
+
+    async def tail() -> AsyncGenerator[str, None]:
+        cursor = after_sequence
+        while True:
+            # Read terminal state first. A committed terminal transition makes
+            # its event visible to the following query on either SQL backend.
+            current = await store.get_run(run_id, session.scopes)
+            if current is None:
+                return
+            rows = await store.list_events(
+                session.id, run_id=run_id, after_sequence=cursor, visibility=visibility,
+                effective_scope=session.scopes, limit=100,
+            )
+            for event in rows:
+                cursor = event.sequence
+                payload = SessionEventResponse.from_core(event).model_dump_json()
+                yield f"id: {cursor}\nevent: runtime_event\ndata: {payload}\n\n"
+            if len(rows) == 100:
+                continue
+            if RunStatus.is_terminal(current.status):
+                return
+            await asyncio.sleep(0.1)
+
+    return StreamingResponse(tail(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+
 @router.get(
     "/{session_id}/events",
     response_model=SessionEventList,
@@ -606,7 +654,7 @@ async def abort_session(
     active_run = await store.get_active_run(session_id, session.scopes)
     projection = RuntimeProjectionService(store)
     if active_run is not None:
-        await projection.transition_run(
+        active_run = await projection.transition_run(
             active_run,
             RunStatus.ABORTING,
             reason="Abort requested",
@@ -1025,7 +1073,7 @@ async def cancel_session(
         session.scopes,
     )
     if active_run is not None:
-        await projection.transition_run(
+        active_run = await projection.transition_run(
             active_run,
             RunStatus.ABORTING,
             reason="Cancel requested",
@@ -1104,19 +1152,6 @@ async def pause_session(
 # ──────────────────────────────────────────────────────────────────────────────
 # Helpers
 # ──────────────────────────────────────────────────────────────────────────────
-
-
-async def _find_session_by_idempotency_key(
-    store: StorageBackend,
-    idempotency_key: str,
-    scope: dict[str, str],
-) -> Any | None:
-    """Find an existing session by idempotency key in the given scope."""
-    sessions = await store.list_sessions(filter_scopes=scope)
-    for s in sessions:
-        if s.metadata and s.metadata.get("idempotency_key") == idempotency_key:
-            return s
-    return None
 
 
 async def _transition_status(

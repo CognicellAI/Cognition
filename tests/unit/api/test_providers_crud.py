@@ -26,6 +26,23 @@ def setup_registry(tmp_path_factory):
     yield
 
 
+@pytest.fixture(autouse=True)
+def operator_grants(monkeypatch):
+    from server.app.capability_bindings import ProviderBinding
+    from server.app.settings import get_settings
+
+    names = ("sort-a-provider", "sort-b-provider", "sort-c-provider", "test-provider-create",
+             "test-provider-dup", "test-provider-patch", "test-provider-priority",
+             "test-provider-invalid-patch", "test-provider-invalid-type",
+             "test-provider-delete", "test-provider-gone")
+    grants = {name: ProviderBinding(scope={}, provider="openai", models=["gpt-4", "gpt-4o", "gpt-3.5-turbo"]) for name in names}
+    grants["openrouter-legacy-extra-fields"] = ProviderBinding(scope={}, provider="openai_compatible",
+        base_url="https://openrouter.ai/api/v1", models=["gpt-4o"])
+    grants["test-provider-full"] = ProviderBinding(scope={}, provider="bedrock", region="us-east-1",
+        api_key_env="AWS_ACCESS_KEY_ID", role_arn="arn:aws:iam::123456789:role/TestRole", models=["claude-3-sonnet"])
+    monkeypatch.setattr(get_settings(), "provider_bindings", grants)
+
+
 class TestListProviders:
     def test_list_returns_200(self):
         response = client.get("/models/providers")
@@ -138,16 +155,16 @@ class TestCreateProvider:
             "/models/providers",
             json={"id": "x", "provider": "mystic_cloud", "model": "foo-1"},
         )
-        assert response.status_code == 500
-        assert "Unsupported provider" in response.json()["detail"]
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Invalid provider configuration"
 
     def test_create_openai_compatible_requires_base_url(self):
         response = client.post(
             "/models/providers",
             json={"id": "openrouter", "provider": "openai_compatible", "model": "gpt-4o"},
         )
-        assert response.status_code == 500
-        assert "require base_url" in response.json()["detail"]
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Invalid provider configuration"
 
     def test_create_openai_compatible_accepts_legacy_extra_fields_base_url(self):
         response = client.post(
@@ -174,8 +191,8 @@ class TestCreateProvider:
                 "base_url": "https://api.example.com/v1",
             },
         )
-        assert response.status_code == 500
-        assert "base_url is only valid" in response.json()["detail"]
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Invalid provider configuration"
 
     def test_create_bedrock_requires_region(self):
         response = client.post(
@@ -186,8 +203,8 @@ class TestCreateProvider:
                 "model": "claude-3-sonnet",
             },
         )
-        assert response.status_code == 500
-        assert "require region" in response.json()["detail"]
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Invalid provider configuration"
 
 
 class TestUpdateProvider:
@@ -236,8 +253,8 @@ class TestUpdateProvider:
             "/models/providers/test-provider-invalid-patch",
             json={"region": "us-east-1"},
         )
-        assert response.status_code == 500
-        assert "region is only valid for bedrock providers" in response.json()["detail"]
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Invalid provider configuration"
 
     def test_patch_provider_rejects_invalid_provider_type(self):
         client.post(
@@ -248,8 +265,8 @@ class TestUpdateProvider:
             "/models/providers/test-provider-invalid-type",
             json={"provider": "mystic_cloud"},
         )
-        assert response.status_code == 500
-        assert "Unsupported provider" in response.json()["detail"]
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Invalid provider configuration"
 
 
 class TestDeleteProvider:

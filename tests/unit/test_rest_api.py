@@ -18,7 +18,7 @@ from server.app.api.dependencies import (
     set_config_store,
 )
 from server.app.main import app
-from server.app.models import RunStatus, SessionStatus
+from server.app.models import RunStatus
 from server.app.runtime_projection import RuntimeProjectionService
 from server.app.settings import Settings
 
@@ -57,31 +57,17 @@ class TestHealthEndpoints:
         assert "active_sessions" in data
         assert "timestamp" in data
 
-    def test_health_active_sessions_excludes_terminal_sessions(self):
-        """Health active_sessions reports non-terminal sessions only."""
+    def test_health_is_independent_of_storage(self):
+        def unavailable():
+            raise AssertionError("Liveness accessed storage")
 
-        class FakeStorage:
-            async def list_sessions(self):
-                from types import SimpleNamespace
-
-                return [
-                    SimpleNamespace(status=SessionStatus.IDLE),
-                    SimpleNamespace(status=SessionStatus.ACTIVE),
-                    SimpleNamespace(status=SessionStatus.WAITING_FOR_APPROVAL),
-                    SimpleNamespace(status=SessionStatus.DONE),
-                    SimpleNamespace(status=SessionStatus.FAILED),
-                    SimpleNamespace(status=SessionStatus.ABORTED),
-                    SimpleNamespace(status=SessionStatus.EXPIRED),
-                ]
-
-        app.dependency_overrides[get_storage_backend_dep] = lambda: FakeStorage()
+        app.dependency_overrides[get_storage_backend_dep] = unavailable
         try:
             response = client.get("/health")
         finally:
-            app.dependency_overrides.pop(get_storage_backend_dep, None)
-
+            app.dependency_overrides.pop(get_storage_backend_dep)
         assert response.status_code == 200
-        assert response.json()["active_sessions"] == 3
+        assert response.json()["active_sessions"] is None
 
     def test_ready_check(self):
         """Test ready endpoint returns ready status."""
@@ -111,13 +97,13 @@ class TestHealthEndpoints:
         """Unhandled 500 responses must not expose raw exception text."""
 
         class FailingStorage:
-            async def list_sessions(self):
+            async def list_sessions(self, **kwargs):
                 raise RuntimeError("secret database path /private/tenant/acme")
 
         app.dependency_overrides[get_storage_backend_dep] = lambda: FailingStorage()
         redacting_client = TestClient(app, raise_server_exceptions=False)
         try:
-            response = redacting_client.get("/health")
+            response = redacting_client.get("/sessions")
         finally:
             app.dependency_overrides.pop(get_storage_backend_dep, None)
 

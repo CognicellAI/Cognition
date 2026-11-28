@@ -13,6 +13,7 @@ import httpx
 from mcp.client.auth import OAuthClientProvider
 
 from server.app.agent.mcp_auth import McpAuthenticationError, create_mcp_oauth_auth
+from server.app.capability_bindings import CapabilityDenied, McpBinding
 from server.app.settings import Settings
 from server.app.storage.mcp_oauth import (
     EncryptedMcpOAuthTokenStorage,
@@ -86,6 +87,7 @@ class McpOAuthFlowCoordinator:
         effective_scope: dict[str, str],
     ) -> McpOAuthFlowView:
         """Start authorization or report an existing exact-partition token."""
+        self._admit(server_url, effective_scope)
         storage = self._storage(agent_name, effective_scope, server_url)
         try:
             if await storage.get_tokens() is not None:
@@ -212,9 +214,21 @@ class McpOAuthFlowCoordinator:
         self._flows.clear()
         self._states.clear()
 
-    async def _drive(self, flow: _PendingFlow, auth: OAuthClientProvider) -> None:
+    def _admit(self, url: str, scope: dict[str, str]) -> McpBinding:
+        from server.app.agent.mcp_client import admitted_mcp_binding
+
         try:
+            return admitted_mcp_binding(self._settings, url, "mcp_oauth", None, scope)
+        except CapabilityDenied as exc:
+            raise McpOAuthFlowError("oauth_configuration_binding_unavailable") from exc
+
+    async def _drive(self, flow: _PendingFlow, auth: OAuthClientProvider) -> None:
+        from server.app.agent.mcp_client import mcp_request_guard
+
+        try:
+            grant = self._admit(flow.server_url, flow.effective_scope)
             async with httpx.AsyncClient(
+                event_hooks={"request": [mcp_request_guard(grant)]},
                 auth=auth,
                 timeout=self._settings.mcp_oauth_timeout_seconds,
                 follow_redirects=False,

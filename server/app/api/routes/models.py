@@ -12,10 +12,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from pydantic import ValidationError
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from server.app.agent.resolver import RuntimeResolver
+from server.app.agent.resolver import RuntimeResolver, SelectedModelTarget
 from server.app.api.dependencies import (
+    debit_runtime_request,
     get_config_store,
     get_model_catalog_dep,
     get_runtime_resolver,
@@ -33,7 +36,10 @@ from server.app.api.models import (
 )
 from server.app.api.scoping import SessionScope
 from server.app.llm.model_catalog import ModelCatalog
+from server.app.exceptions import LLMProviderConfigError
+from server.app.storage.config_models import ProviderConfig
 from server.app.settings import Settings
+from server.app.storage.config_registry import ConfigRevisionConflictError
 from server.app.storage.config_store import ConfigStore
 
 if TYPE_CHECKING:
@@ -210,30 +216,20 @@ async def list_models_for_provider(
 @router.post("/providers", response_model=ProviderResponse, status_code=201)
 async def create_provider(
     body: ProviderCreate,
+    settings: Settings = Depends(get_settings_dep),
     scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
     config_store: ConfigStore = Depends(get_config_store),  # noqa: B008
 ) -> ProviderResponse:
     """Create or replace a provider config in the ConfigStore."""
     try:
-        effective_scope = scope.get_all() or (body.scope or {})
-        provider_data: dict[str, Any] = {
-            "id": body.id,
-            "provider": body.provider,
-            "model": body.model,
-            "display_name": body.display_name,
-            "enabled": body.enabled,
-            "priority": body.priority,
-            "max_retries": body.max_retries,
-            "timeout": body.timeout,
-            "api_key_env": body.api_key_env,
-            "base_url": body.base_url,
-            "region": body.region,
-            "role_arn": body.role_arn,
-            "extra": body.extra,
-            "scope": effective_scope,
-            "source": "api",
-        }
-        await config_store.upsert_provider_from_dict(provider_data)
+        effective_scope = scope.get_all()
+        if "scope" in body.model_fields_set and body.scope != effective_scope:
+            raise HTTPException(status_code=400, detail="Conflicting configuration scope")
+        provider_config = ProviderConfig.model_validate(body.model_dump() | {"scope": effective_scope, "source": "api"})
+        RuntimeResolver(config_store, settings).admit_target(
+            SelectedModelTarget.from_provider(provider_config), effective_scope, require_credential=False
+        )
+        await config_store.upsert_provider(provider_config)
         provider = await config_store.get_provider(body.id, scope=effective_scope)
         if provider is None:
             raise HTTPException(status_code=500, detail="Provider not found after creation")
@@ -254,14 +250,19 @@ async def create_provider(
             scope=provider.scope,
             source=provider.source,
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid provider configuration") from exc
+    except LLMProviderConfigError as exc:
+        raise HTTPException(status_code=403, detail="Provider binding unavailable") from exc
+    except ConfigRevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail="Configuration ownership conflict") from exc
 
 
 @router.patch("/providers/{provider_id}", response_model=ProviderResponse)
 async def update_provider(
     provider_id: str,
     body: ProviderUpdate,
+    settings: Settings = Depends(get_settings_dep),
     scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
     config_store: ConfigStore = Depends(get_config_store),  # noqa: B008
 ) -> ProviderResponse:
@@ -269,11 +270,16 @@ async def update_provider(
     try:
         scope_dict = scope.get_all() or None
         provider = await config_store.get_provider(provider_id, scope=scope_dict)
-        if provider is None:
+        if provider is None or provider.scope != scope.get_all():
             raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not found")
 
+        if provider.source == "file":
+            raise HTTPException(status_code=409, detail="Configuration is deployment-managed")
         updates = body.model_dump(exclude_none=True)
         updated = provider.__class__.model_validate(provider.model_dump() | updates)
+        RuntimeResolver(config_store, settings).admit_target(
+            SelectedModelTarget.from_provider(updated), scope.get_all(), require_credential=False
+        )
         await config_store.upsert_provider(updated)
 
         return ProviderResponse(
@@ -293,10 +299,14 @@ async def update_provider(
             scope=updated.scope,
             source=updated.source,
         )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid provider configuration") from exc
+    except LLMProviderConfigError as exc:
+        raise HTTPException(status_code=403, detail="Provider binding unavailable") from exc
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+    except ConfigRevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail="Configuration ownership conflict") from exc
 
 
 @router.delete("/providers/{provider_id}", status_code=204)
@@ -312,11 +322,11 @@ async def delete_provider(
             raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not found")
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+    except ConfigRevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail="Configuration ownership conflict") from exc
 
 
-@router.post("/providers/{provider_id}/test", response_model=ProviderTestResponse)
+@router.post("/providers/{provider_id}/test", response_model=ProviderTestResponse, dependencies=[Depends(debit_runtime_request)])
 async def test_provider(
     provider_id: str,
     scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
@@ -351,6 +361,12 @@ async def test_provider(
     if provider_config is None:
         raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not found")
 
+    target = SelectedModelTarget.from_provider(provider_config)
+    try:
+        runtime_resolver.admit_target(target, scope.get_all())
+    except LLMProviderConfigError as exc:
+        raise HTTPException(status_code=403, detail="Provider binding unavailable") from exc
+
     # 2. Resolve API key from environment
     api_key = os.environ.get(provider_config.api_key_env) if provider_config.api_key_env else None
 
@@ -364,12 +380,12 @@ async def test_provider(
             region=provider_config.region,
             role_arn=provider_config.role_arn,
         )
-    except LLMProviderConfigError as e:
+    except LLMProviderConfigError:
         return ProviderTestResponse(
             success=False,
             provider=provider_config.provider,
             model=provider_config.model,
-            message=str(e),
+            message="provider_configuration_failed",
         )
 
     # 4. Make a minimal call to verify reachability and credentials
@@ -383,10 +399,10 @@ async def test_provider(
             message="Connection successful",
             response_preview=preview,
         )
-    except Exception as e:
+    except Exception:
         return ProviderTestResponse(
             success=False,
             provider=provider_config.provider,
             model=provider_config.model,
-            message=str(e),
+            message="connection_failed",
         )

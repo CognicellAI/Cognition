@@ -61,6 +61,7 @@ async def resolve_runtime_manifest(
         )
         resolved_model = resolver.resolve_model_config_for_target(
             target,
+            scope=effective_scope,
             session=session,
             agent_def=definition,
         )

@@ -15,6 +15,7 @@ from langchain_core.language_models import BaseChatModel
 from server.app.agent.definition import AgentDefinition
 from server.app.exceptions import LLMProviderConfigError
 from server.app.settings import Settings
+from server.app.storage.config_models import ProviderConfig
 from server.app.storage.config_store import ConfigStore
 
 logger = structlog.get_logger(__name__)
@@ -33,6 +34,12 @@ class SelectedModelTarget:
     api_key_env: str | None = None
     max_retries: int | None = None
     timeout: int | None = None
+
+    @classmethod
+    def from_provider(cls, row: ProviderConfig) -> SelectedModelTarget:
+        return cls(provider=row.provider, model_id=row.model, provider_id=row.id,
+                   base_url=row.base_url, region=row.region, role_arn=row.role_arn,
+                   api_key_env=row.api_key_env, max_retries=row.max_retries, timeout=row.timeout)
 
     def to_safe_manifest(self) -> dict[str, Any]:
         """Return credential-free provider selection data for run manifests."""
@@ -459,7 +466,30 @@ class RuntimeResolver:
             target,
             session=session,
             agent_def=agent_def,
+            scope=scope,
         )
+
+    def admit_target(self, target: SelectedModelTarget, scope: dict[str, str], *, require_credential: bool = True) -> None:
+        """Check the effective destination and credential together before credential lookup."""
+        if target.provider == "mock" and not any(
+            (target.base_url, target.api_key_env, target.role_arn, target.region)
+        ):
+            return
+        matches = [
+            binding for name, binding in self._settings.provider_bindings.items()
+            if (target.provider_id is None or target.provider_id == name)
+            and binding.admits(scope)
+            and binding.provider == target.provider
+            and target.model_id in binding.models
+            and binding.api_key_env == target.api_key_env
+            and binding.base_url == self._resolve_base_url(target.provider, target.base_url)
+            and binding.region == self._resolve_region(target.provider, target.region)
+            and binding.role_arn == self._resolve_role_arn(target.provider, target.role_arn)
+        ]
+        if len(matches) != 1:
+            raise LLMProviderConfigError(provider=target.provider, reason="Provider binding unavailable")
+        if require_credential and target.api_key_env and not os.environ.get(target.api_key_env):
+            raise LLMProviderConfigError(provider=target.provider, reason="Provider credential unavailable")
 
     def resolve_model_config_for_target(
         self,
@@ -467,8 +497,10 @@ class RuntimeResolver:
         *,
         session: Any,
         agent_def: Any | None = None,
+        scope: dict[str, str] | None = None,
     ) -> ResolvedModelConfig:
         """Resolve a model config from an already-selected provider target."""
+        self.admit_target(target, scope if scope is not None else getattr(session, "scopes", {}) or {})
         recursion_limit = self._resolve_recursion_limit(session=session, agent_def=agent_def)
         return ResolvedModelConfig(
             provider=target.provider,
@@ -507,6 +539,7 @@ class RuntimeResolver:
                     "timeout": resolved_identity.get("timeout"),
                 }
         target = SelectedModelTarget.from_manifest(target_data)
+        self.admit_target(target, getattr(session, "scopes", {}) or {})
         recursion_raw = provider.get("recursion_limit") if isinstance(provider, dict) else None
         recursion_limit = (
             int(recursion_raw)
@@ -712,12 +745,13 @@ class RuntimeResolver:
             ) from exc
 
         if provider_config is None:
-            raise LLMProviderConfigError(
-                provider=provider_id,
-                reason=(
-                    f"Provider config '{provider_id}' not found in ConfigStore. "
-                    "Check that the provider_id matches an existing provider config ID."
-                ),
+            binding = self._settings.provider_bindings.get(provider_id)
+            if binding is None or not binding.admits(scope or {}) or len(binding.models) != 1:
+                raise LLMProviderConfigError(provider=provider_id, reason="Provider binding unavailable")
+            return SelectedModelTarget(
+                provider=binding.provider, provider_id=provider_id, model_id=binding.models[0],
+                base_url=binding.base_url, role_arn=binding.role_arn, api_key_env=binding.api_key_env,
+                region=binding.region,
             )
         if not provider_config.enabled:
             raise LLMProviderConfigError(
