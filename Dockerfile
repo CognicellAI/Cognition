@@ -83,7 +83,7 @@ COPY pyproject.toml .
 
 # Create workspace directory and set permissions
 RUN mkdir -p /workspace /home/cognition/.cache && \
-    chown -R cognition:cognition /workspace /app /home/cognition
+    chown cognition:cognition /workspace /home/cognition/.cache
 
 # Switch to non-root user
 USER cognition

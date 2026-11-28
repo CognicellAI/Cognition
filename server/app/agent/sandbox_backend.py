@@ -1484,72 +1484,41 @@ def create_sandbox_backend(
 def validate_k8s_sandbox_config(
     namespace: str = "default",
     router_url: str = "http://sandbox-router-svc.default.svc.cluster.local:8080",
+    template: str = "cognition-sandbox",
 ) -> list[str]:
-    """Validate K8s sandbox prerequisites at startup.
-
-    Checks that the Sandbox CRD is installed and the router is reachable.
-    Returns a list of warning messages for issues that are not fatal.
-
-    Raises:
-        RuntimeError: If the Sandbox CRD is not installed (fatal misconfiguration).
-    """
-    warnings: list[str] = []
-
+    """Check the prerequisites selected by a Kubernetes deployment before serving."""
     try:
-        from kubernetes import client as k8s_client
-        from kubernetes.config import load_incluster_config
-
+        from kubernetes import client as k8s
+        from kubernetes.config import ConfigException, load_incluster_config, load_kube_config
+    except ImportError:
+        raise RuntimeError("Kubernetes sandbox requires the k8s package extra") from None
+    try:
         try:
             load_incluster_config()
-        except Exception:
-            from kubernetes.config import load_kube_config
+        except ConfigException:
+            load_kube_config()
+    except ConfigException:
+        raise RuntimeError("Kubernetes sandbox requires a service account or kubeconfig") from None
 
+    with k8s.ApiClient() as client:
+        crds = k8s.ApiextensionsV1Api(client)
+        for name in ("sandboxes.agents.x-k8s.io", "sandboxclaims.extensions.agents.x-k8s.io",
+                     "sandboxtemplates.extensions.agents.x-k8s.io"):
             try:
-                load_kube_config()
+                crds.read_custom_resource_definition(name=name, _request_timeout=(3, 5))
             except Exception:
-                warnings.append("No K8s config available (not in cluster, no kubeconfig)")
-                return warnings
-
-        api = k8s_client.ApiextensionsV1Api()
+                raise RuntimeError(f"Kubernetes sandbox requires read access to installed CRD {name}") from None
         try:
-            api.read_custom_resource_definition(name="sandboxes.agents.x-k8s.io")
-        except k8s_client.rest.ApiException as e:
-            if e.status == 404:
-                raise RuntimeError(
-                    "Sandbox CRD 'sandboxes.agents.x-k8s.io' not found. "
-                    "Install the agent-sandbox controller: "
-                    "kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.3.10/manifest.yaml"
-                ) from e
-            warnings.append(f"Could not verify Sandbox CRD: {e}")
-
-        try:
-            api.read_custom_resource_definition(name="sandboxclaims.extensions.agents.x-k8s.io")
-        except k8s_client.rest.ApiException as e:
-            if e.status == 404:
-                raise RuntimeError(
-                    "SandboxClaim CRD 'sandboxclaims.extensions.agents.x-k8s.io' not found. "
-                    "Install agent-sandbox extensions: "
-                    "kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.3.10/extensions.yaml"
-                ) from e
-            warnings.append(f"Could not verify SandboxClaim CRD: {e}")
-
-    except ImportError:
-        warnings.append("kubernetes Python package not installed; skipping CRD validation")
+            k8s.CustomObjectsApi(client).get_namespaced_custom_object(
+                group="extensions.agents.x-k8s.io", version="v1alpha1", namespace=namespace,
+                plural="sandboxtemplates", name=template, _request_timeout=(3, 5))
+        except Exception:
+            raise RuntimeError("Configured SandboxTemplate is missing or inaccessible in its namespace") from None
 
     import httpx
-
     try:
-        resp = httpx.get(f"{router_url}/healthz", timeout=5)
-        if resp.status_code != 200:
-            warnings.append(
-                f"Router health check returned {resp.status_code}: {router_url}/healthz"
-            )
-    except Exception as e:
-        warnings.append(f"Router not reachable at {router_url}: {e}")
-
-    if warnings:
-        logger.warning("K8s sandbox validation warnings", warnings=warnings)
-    else:
-        logger.info("K8s sandbox validation passed")
-
-    return warnings
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=5) as http:
+            http.get(router_url.rstrip("/") + "/healthz").raise_for_status()
+    except httpx.HTTPError:
+        raise RuntimeError("Configured sandbox router did not pass its health check") from None
+    return []

@@ -240,6 +240,7 @@ async def _initialize_runtime(app: FastAPI, resources: AsyncExitStack) -> None:
             validate_k8s_sandbox_config(
                 namespace=settings.k8s_sandbox_namespace,
                 router_url=settings.k8s_sandbox_router_url,
+                template=settings.k8s_sandbox_template,
             )
         except RuntimeError as e:
             logger.error("K8s sandbox validation failed", error=str(e))
