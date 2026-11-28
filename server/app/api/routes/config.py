@@ -4,6 +4,7 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
 
+from server.app.agent.capability_policy import admit_delegates
 from server.app.api.dependencies import (
     get_config_store,
     get_model_catalog_dep,
@@ -18,10 +19,11 @@ from server.app.api.models import (
     GlobalProviderDefaultsUpdate,
 )
 from server.app.api.scoping import SessionScope
+from server.app.capability_bindings import CapabilityDeniedError
 from server.app.config_loader import load_config
 from server.app.llm.model_catalog import ModelCatalog
 from server.app.models import PromptConfig
-from server.app.settings import Settings
+from server.app.settings import Settings, get_settings
 from server.app.storage.config_models import GlobalAgentDefaults
 from server.app.storage.config_store import ConfigStore
 
@@ -160,5 +162,9 @@ async def patch_agent_defaults(
             **updates.model_dump(exclude_none=True, mode="json"),
         }
     )
+    try:
+        admit_delegates(merged.async_subagents, scope.get_all(), get_settings())
+    except CapabilityDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Delegate binding unavailable") from exc
     await config_store.set_global_agent_defaults(merged, scope.get_all())
     return _agent_defaults_response(merged)

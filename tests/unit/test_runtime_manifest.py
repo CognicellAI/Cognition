@@ -175,6 +175,16 @@ async def test_runtime_manifest_pins_provider_selection_for_active_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     scope = {"tenant": "provider-pin"}
+    from server.app.capability_bindings import ProviderBinding
+    from server.app.settings import get_settings
+    from server.app.exceptions import LLMProviderConfigError
+
+    def grants(version):
+        return {"primary-provider": ProviderBinding(scope=scope, provider="openai_compatible",
+            models=[f"{version}-model"], base_url=f"https://{version}.example/v1", api_key_env="PINNED_PROVIDER_API_KEY")}
+
+    monkeypatch.setenv("PINNED_PROVIDER_API_KEY", "resolved-key")
+    monkeypatch.setattr(get_settings(), "provider_bindings", grants("first"))
     registry = MemoryConfigRegistry()
     config_store = DefaultConfigStore(registry, workspace_path=tmp_path)
     await config_store.upsert_provider(
@@ -239,7 +249,7 @@ async def test_runtime_manifest_pins_provider_selection_for_active_run(
     )
 
     monkeypatch.setenv("PINNED_PROVIDER_API_KEY", "resolved-key")
-    settings = Settings()
+    settings = Settings(provider_bindings=grants("first"))
     settings.workspace_root = tmp_path
     resolver = RuntimeResolver(config_store, settings)
     build_calls: list[dict[str, object]] = []
@@ -262,6 +272,12 @@ async def test_runtime_manifest_pins_provider_selection_for_active_run(
     assert build_calls[-1]["model_id"] == "first-model"
     assert build_calls[-1]["base_url"] == "https://first.example/v1"
     assert build_calls[-1]["api_key"] == "resolved-key"
+
+    settings.provider_bindings = grants("second")
+    monkeypatch.setattr(get_settings(), "provider_bindings", grants("second"))
+    with pytest.raises(LLMProviderConfigError, match="binding unavailable"):
+        await resolver.resolve_runtime_model_from_manifest(first_manifest, session=first.session)
+    assert len(build_calls) == 1
 
     second = await runtime.submit(
         SubmitTask(

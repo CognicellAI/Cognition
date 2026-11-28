@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import get_args
@@ -23,6 +25,25 @@ from server.app.storage.mcp_readiness import (
     McpReadinessObservation,
     MemoryMcpReadinessRepository,
 )
+
+
+@pytest.fixture(autouse=True)
+def transport_grants(monkeypatch):
+    routes = [
+        ("https://mcp.example.test/docs", "none", None),
+        ("https://mcp.example.test/mcp", "none", None),
+        ("https://mcp.example.test/github", "mcp_oauth", None),
+        ("https://github.test/mcp", "mcp_oauth", None),
+        ("https://mcp.example.test/direct", "static_bearer", "DIRECT_MCP_TOKEN"),
+        ("https://mcp.example.test/direct", "static_bearer", "MISSING_MCP_TOKEN"),
+        ("https://mcp-egress.internal/mcp/github", "workload_token_exchange", "egress"),
+    ]
+    monkeypatch.setenv("COGNITION_MCP_OUTBOUND_TRANSPORT_ENABLED", "true")
+    monkeypatch.setenv("COGNITION_MCP_ALLOWED_ORIGINS", '["https://mcp.example.test","https://github.test","https://mcp-egress.internal"]')
+    monkeypatch.setenv("COGNITION_MCP_BINDINGS", json.dumps([
+        {"scope": {}, "url": url, "auth_type": kind, "credential": credential}
+        for url, kind, credential in routes
+    ]))
 
 
 def _mcp_settings(*origins: str) -> Settings:

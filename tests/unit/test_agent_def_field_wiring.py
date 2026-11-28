@@ -885,7 +885,10 @@ class TestConfigMaxTokens:
         from server.app.agent.definition import AgentConfig, AgentDefinition
         from server.app.agent.resolver import RuntimeResolver
 
-        settings = MagicMock()
+        from server.app.settings import Settings
+        from server.app.agent.resolver import SelectedModelTarget
+
+        settings = Settings(provider_bindings={"test": {"scope": {}, "provider": "openai", "models": ["gpt-4o"]}})
         resolver = RuntimeResolver(config_store=None, settings=settings)
         session = _make_session()
         agent_def = AgentDefinition(
@@ -899,7 +902,7 @@ class TestConfigMaxTokens:
                 resolver,
                 "select_model_target_for_session",
                 new=AsyncMock(
-                    return_value=MagicMock(
+                    return_value=SelectedModelTarget(
                         provider="openai",
                         model_id="gpt-4o",
                         api_key_env=None,

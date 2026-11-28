@@ -54,7 +54,7 @@ class _Coordinator:
         self.completed = kwargs
         return McpOAuthFlowView(flow_id="flow-id", status="authorized")
 
-    def get(self, **kwargs):
+    async def get(self, **kwargs):
         return McpOAuthFlowView(flow_id=kwargs["flow_id"], status="authorization_required")
 
 

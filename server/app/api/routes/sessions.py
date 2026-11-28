@@ -151,7 +151,7 @@ async def _normalize_session_config(
             "Session config specifies provider but no model. Set config.model alongside config.provider."
         )
 
-    if request.config.model is None:
+    if request.config.model is None and request.config.provider_id is None:
         return
 
     if request.config.provider is None and request.config.provider_id is None:
@@ -167,12 +167,12 @@ async def _normalize_session_config(
                 "Set config.provider_id or config.provider alongside config.model."
             )
 
-        provider_types = {config.provider for config in matches}
-        if len(provider_types) > 1:
+        if len(matches) > 1:
             raise _unprocessable_entity(
-                f"Model '{request.config.model}' is configured on multiple provider types. "
-                "Set config.provider_id or config.provider explicitly."
+                f"Model '{request.config.model}' is configured on multiple provider bindings. "
+                "Set config.provider_id explicitly."
             )
+        request.config.provider_id = matches[0].id
 
     resolver = RuntimeResolver(config_store=config_store, settings=settings)
     probe_session = type("ProbeSession", (), {"config": request.config})()
@@ -182,11 +182,12 @@ async def _normalize_session_config(
             scope=scope.get_all() or None,
             agent_def=None,
         )
+        resolver.admit_target(target, scope.get_all(), require_credential=False)
     except Exception as exc:
         from server.app.exceptions import LLMProviderConfigError
 
         if isinstance(exc, LLMProviderConfigError):
-            raise _unprocessable_entity(str(exc)) from exc
+            raise _unprocessable_entity("Provider binding unavailable") from exc
         raise
 
     if request.config.provider is None:

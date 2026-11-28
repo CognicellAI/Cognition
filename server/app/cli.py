@@ -695,5 +695,18 @@ def retention(
         raise typer.Exit(code=1)
 
 
+@app.command("config-preflight")
+def config_preflight(database_url: str = typer.Option(..., envvar="COGNITION_DATABASE_URL", help="Existing configuration and lifecycle database")) -> None:
+    """Check stored definitions, scoped defaults, sessions and pinned manifests against deployment grants."""
+    import asyncio
+
+    from server.app.storage.config_preflight import inspect_configuration
+
+    findings = asyncio.run(inspect_configuration(database_url, get_settings()))
+    console.print_json(data={"incompatible": findings})
+    if findings:
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     main()

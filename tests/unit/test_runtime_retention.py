@@ -151,8 +151,11 @@ async def test_scan_pages_are_stable_and_claim_checks_scope_and_shared_thread(ba
     assert [s.id for s in page] == ["a"]
     assert [s.id for s in await backend.scan_retention_sessions(cutoff(), after_id="a", limit=1)] == ["b"]
     assert await backend.claim_retention_session(session.id, {"project": "b"}, cutoff()) is None
-    await backend.create_session("shared", session.thread_id, SessionConfig(), "other", scopes={"project": "other"})
-    assert await backend.claim_retention_session(session.id, session.scopes, cutoff()) is None
+    from server.app.exceptions import SessionAlreadyExistsError
+
+    with pytest.raises(SessionAlreadyExistsError):
+        await backend.create_session("shared", session.thread_id, SessionConfig(), "other", scopes={"project": "other"})
+    assert await backend.claim_retention_session(session.id, session.scopes, cutoff()) is not None
 
 
 @pytest.mark.asyncio

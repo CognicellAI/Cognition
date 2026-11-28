@@ -120,7 +120,7 @@ async def get_mcp_oauth_authorization(
 ) -> McpOAuthAuthorizationResponse:
     """Observe a transaction only inside its exact trusted scope."""
     try:
-        view = coordinator.get(flow_id=flow_id, effective_scope=scope.get_all())
+        view = await coordinator.get(flow_id=flow_id, effective_scope=scope.get_all())
     except McpOAuthFlowError as exc:
         raise HTTPException(status_code=404, detail=exc.category) from exc
     return _response(view)

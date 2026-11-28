@@ -15,7 +15,7 @@ from typing import Any, NamedTuple, cast
 import structlog
 from deepagents import create_deep_agent as _create_deep_agent
 
-from server.app.capability_bindings import CapabilityDenied, admit_delegate
+from server.app.capability_bindings import CapabilityDeniedError, admit_delegate
 from server.app.declarative import OutputFormat, resolve_output_schema
 from server.app.storage.common import canonical_json_digest
 
@@ -372,14 +372,10 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
     settings = params.settings or get_settings()
     project_path = Path(params.project_path).resolve()
 
-    sandbox_id = f"cognition-{project_path.name}"
-    k8s_labels: dict[str, str] | None = None
-    if params.scope:
-        k8s_labels = {}
-        for key, value in params.scope.items():
-            safe_key = key.replace("_", "-")
-            k8s_labels[f"cognition.io/{safe_key}"] = str(value)
-        k8s_labels["cognition.io/session"] = sandbox_id
+    sandbox_id = "cognition-" + canonical_json_digest({"workspace": str(project_path), "scope": params.scope or {}})[:32]
+    k8s_labels = {"cognition.io/assignment": canonical_json_digest(
+        {"session": sandbox_id, "scope": params.scope or {}}
+    )[:32]}
 
     config_store = params.config_store
     resolved_sandbox_profile = params.sandbox_profile or settings.aws_lambda_microvm_default_profile
@@ -402,12 +398,9 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
         sandbox_profile_config = current_profile
 
     if sandbox_profile_config is not None:
-        digest = canonical_json_digest(sandbox_profile_config.model_dump(mode="json", exclude={"scope", "source"}))
+        from server.app.agent.capability_policy import admit_profile
         role = params.sandbox_execution_role_arn or sandbox_profile_config.default_execution_role_arn
-        if not any(grant.admits(params.scope or {}) and grant.profile_name == sandbox_profile_config.name
-                   and grant.profile_digest == digest and grant.execution_role_arn == role
-                   for grant in settings.sandbox_bindings):
-            raise CapabilityDenied("Sandbox binding unavailable")
+        admit_profile(sandbox_profile_config, role, params.scope or {}, settings)
 
     runtime_initializer = None
     if sandbox_profile_config is not None and sandbox_profile_config.runtime_initialization_required:
@@ -642,16 +635,50 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
         ]
     )
 
+    from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
+
+    from server.app.agent.definition import AgentConfig, SubagentDefinition
+    from server.app.agent.resolver import RuntimeResolver
+
     agent_subagents: list[Any] = []
-    for subagent in raw_subagents:
-        if not isinstance(subagent, dict):
-            agent_subagents.append(subagent)
-            continue
-        spec = {**subagent, "description": subagent.get("description", "")}
-        agent_subagents.append(spec)
+    for child in raw_subagents:
+        if isinstance(child, SubagentDefinition):
+            child = child.model_dump(exclude_none=True)
+        if not isinstance(child, dict):
+            raise ValueError("A delegated agent requires an explicit definition")
+        spec = {**child, "description": child.get("description") or ""}
+        child_config = AgentConfig.model_validate(spec.pop("config", {}))
+        if child_config.provider or child_config.model:
+            resolver = RuntimeResolver(config_store, settings)
+            target = resolver.declared_target(child_config.provider, child_config.model, params.scope or {})
+            resolved = resolver.resolve_model_config_for_target(target, scope=params.scope or {}, session=None, agent_def=None)
+            spec["model"] = resolver.build_model(provider=resolved.provider, model_id=resolved.model_id,
+                base_url=resolved.base_url, api_key=resolved.api_key, region=resolved.region, role_arn=resolved.role_arn,
+                temperature=child_config.temperature, max_tokens=child_config.max_tokens)
+        # A provider:model string would let the framework construct its own
+        # client. The execution graph supplies the already admitted parent model.
+        if isinstance(spec.get("model"), str):
+            raise CapabilityDeniedError("A child model requires a resolved provider binding")
+        if agent_permissions and "permissions" in spec:
+            # Narrow the inherited rules. A child cannot independently introduce
+            # an allow exception into a parent's ordered permission list.
+            parent = [_permission_dict(rule) for rule in agent_permissions]
+            restrictions = [_permission_dict(rule) for rule in spec["permissions"]]
+            if any(rule["mode"] == "allow" and rule not in parent for rule in restrictions):
+                raise CapabilityDeniedError("Child filesystem permission exceeds parent policy")
+            spec["permissions"] = _resolve_filesystem_permissions(
+                [rule for rule in restrictions if rule["mode"] == "deny"] + parent
+            )
+        if agent_interrupt_on and "interrupt_on" in spec:
+            spec["interrupt_on"] = {**spec["interrupt_on"], **agent_interrupt_on}
+        child_middleware = [ToolVisibilityMiddleware(sorted(set(excluded_tools) | set(child_config.excluded_tools)))
+            if isinstance(m, ToolVisibilityMiddleware) else ToolSecurityMiddleware(sorted(set(blocked_tools) | set(child_config.blocked_tools)))
+            if isinstance(m, ToolSecurityMiddleware) else m for m in agent_middleware]
+        agent_subagents.extend(_inject_subagent_middleware([spec], child_middleware))
+    if not any(child["name"] == GENERAL_PURPOSE_SUBAGENT["name"] for child in agent_subagents):
+        agent_subagents.extend(_inject_subagent_middleware([{**GENERAL_PURPOSE_SUBAGENT, "skills": agent_skills}], agent_middleware))
     agent_subagents.extend(_resolve_async_subagents(raw_async_subagents, settings, params.scope or {}))
 
-    agent_subagents = _inject_subagent_middleware(agent_subagents, agent_middleware)
 
     logger.debug(
         "creating_deep_agent",

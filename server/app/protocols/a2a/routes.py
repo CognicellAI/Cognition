@@ -73,7 +73,6 @@ from server.app.exceptions import (
     RuntimeTaskNotCancelableError,
     RuntimeTaskNotFoundError,
 )
-from server.app.rate_limiter import RateLimiter, RateLimitConfig, budget_key
 from server.app.models import TaskStatus
 from server.app.observability import (
     A2A_ACTIVE_SUBSCRIBERS,
@@ -89,6 +88,7 @@ from server.app.protocols.a2a.task_store import (
     CognitionTaskStore,
     effective_scope_from_context,
 )
+from server.app.rate_limiter import RateLimitConfig, RateLimiter, budget_key
 
 CURRENT_A2A_VERSION = "1.0"
 

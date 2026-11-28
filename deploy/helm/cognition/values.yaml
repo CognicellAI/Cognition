@@ -176,6 +176,9 @@ config:
       namespace: ""
       # URL of the sandbox-router service
       routerUrl: ""
+      # Set this to the router pod labels in the sandbox namespace.
+      routerPodSelector:
+        app: sandbox-router
       # Time-to-live in seconds for sandbox auto-cleanup
       ttl: 3600
       # Optional SandboxWarmPool CR name for pre-warmed allocation

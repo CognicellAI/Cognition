@@ -147,7 +147,7 @@ class MemoryStorageBackend:
         request_digest: str | None = None,
     ) -> Session:
         """Create a new session."""
-        if session_id in self._sessions:
+        if session_id in self._sessions or any(row.thread_id == thread_id for row in self._sessions.values()):
             raise SessionAlreadyExistsError(session_id)
         session = make_session(
             session_id=session_id,

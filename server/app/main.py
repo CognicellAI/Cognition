@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
@@ -116,7 +117,7 @@ async def _initialize_runtime(app: FastAPI, resources: AsyncExitStack) -> None:
     set_mcp_oauth_flow_coordinator(mcp_oauth_flow_coordinator)
 
     # Initialize ConfigRegistry
-    from server.app.storage.factory import create_config_dispatcher, create_config_registry
+    from server.app.storage.factory import create_config_registry
 
     config_registry = create_config_registry(settings)
     if hasattr(config_registry, "close"):
@@ -170,12 +171,8 @@ async def _initialize_runtime(app: FastAPI, resources: AsyncExitStack) -> None:
     set_runtime_resolver(runtime_resolver)
     logger.info("RuntimeResolver initialized")
 
-    # Initialize ConfigChangeDispatcher and wire hot-reload subscribers
-    dispatcher = create_config_dispatcher(settings)
-    dispatcher.subscribe(config_store.on_config_change)
-    resources.push_async_callback(dispatcher.stop)
-    await dispatcher.start()
-    logger.info("ConfigChangeDispatcher started")
+    # API configuration is read from committed storage for each resolution.
+    # File defaults are a deployment snapshot loaded at startup.
 
     # Initialize session manager
     initialize_session_manager(storage_backend, settings)
@@ -327,8 +324,9 @@ async def ready_check(
 ) -> ReadyStatus:
     """Report readiness only while the builder-selected durable stores respond."""
     try:
-        await storage_backend.list_sessions(limit=1)
-        await artifact_store.health_check()
+        async with asyncio.timeout(3):
+            await storage_backend.list_sessions(limit=1)
+            await artifact_store.health_check()
     except Exception as exc:
         logger.warning("Selected durable storage is not ready", error_type=type(exc).__name__)
         response.status_code = 503

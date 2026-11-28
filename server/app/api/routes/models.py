@@ -10,11 +10,10 @@ if it is unreachable, endpoints degrade gracefully.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
-
-from pydantic import ValidationError
+from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import ValidationError
 
 from server.app.agent.resolver import RuntimeResolver, SelectedModelTarget
 from server.app.api.dependencies import (
@@ -35,10 +34,10 @@ from server.app.api.models import (
     ProviderUpdate,
 )
 from server.app.api.scoping import SessionScope
-from server.app.llm.model_catalog import ModelCatalog
 from server.app.exceptions import LLMProviderConfigError
-from server.app.storage.config_models import ProviderConfig
+from server.app.llm.model_catalog import ModelCatalog
 from server.app.settings import Settings
+from server.app.storage.config_models import ProviderConfig
 from server.app.storage.config_registry import ConfigRevisionConflictError
 from server.app.storage.config_store import ConfigStore
 
@@ -117,7 +116,7 @@ async def list_models(
     try:
         provider_configs = await config_store.list_providers(scope=scope.get_all() or None)
     except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=f"ConfigStore unavailable: {e}") from e
+        raise HTTPException(status_code=503, detail="ConfigStore unavailable") from e
 
     configured_provider_types = {p.provider for p in provider_configs if p.enabled}
     if provider is not None:
@@ -179,7 +178,7 @@ async def list_providers(
     except RuntimeError as e:
         raise HTTPException(
             status_code=503,
-            detail=f"ConfigStore unavailable: {e}",
+            detail="ConfigStore unavailable",
         ) from e
 
 

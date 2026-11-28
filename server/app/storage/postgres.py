@@ -177,21 +177,18 @@ class PostgresStorageBackend:
             max_overflow=self.max_pool_size - self.min_pool_size,
         )
 
-        # Create all tables from centralized schema
-        async with async_engine.begin() as conn:
-            await conn.run_sync(metadata.create_all)
+        # Independent replicas may bootstrap a fresh database concurrently.
+        try:
+            async with async_engine.begin() as conn:
+                await conn.exec_driver_sql("SELECT pg_advisory_xact_lock(314820442019)")
+                await conn.run_sync(metadata.create_all)
+        finally:
+            await async_engine.dispose()
 
-        # Create connection pool for operations
-        # asyncpg expects 'postgresql://' not 'postgresql+asyncpg://'
         asyncpg_dsn = self.connection_string.replace("postgresql+asyncpg://", "postgresql://")
         self._pool = await asyncpg.create_pool(
-            asyncpg_dsn,
-            min_size=self.min_pool_size,
-            max_size=self.max_pool_size,
-            command_timeout=60,
+            asyncpg_dsn, min_size=self.min_pool_size, max_size=self.max_pool_size, command_timeout=60
         )
-
-        await async_engine.dispose()
 
         logger.info(
             "PostgreSQL storage initialized",

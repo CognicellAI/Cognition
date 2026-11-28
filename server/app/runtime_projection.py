@@ -141,6 +141,21 @@ class RuntimeProjectionService:
                 )
                 return run
 
+    async def claim_dispatch(self, run: SessionRun) -> bool:
+        """Fence execution against cancellation and a competing dispatch of an admitted attempt."""
+        async with self.store.transaction(run.effective_scope) as store:
+            current = await store.get_run(run.id, run.effective_scope)
+            if current is None or current.status != RunStatus.ACTIVE:
+                return False
+            state = current.metadata.get("dispatch_status")
+            if state is None:
+                return True  # Pre-cutover attempts use their original owner.
+            if state != "pending":
+                return False
+            updated = await store.update_run(run.id, effective_scope=run.effective_scope,
+                metadata={**current.metadata, "dispatch_status": "claimed"})
+            return updated is not None
+
     async def append_event(
         self,
         run: SessionRun,

@@ -83,7 +83,7 @@ RUN groupadd -r sandbox && useradd -r -g sandbox -u 1000 -m sandbox
 RUN mkdir -p /workspace /tmp && chown sandbox:sandbox /workspace /tmp
 
 # ── Runtime server (agent-sandbox python-runtime protocol) ───────────────────
-COPY deploy/sandbox/runtime_server.py /app/runtime_server.py
+COPY deploy/sandbox/runtime_server.py server/app/execution/workspace_files.py /app/
 RUN chown sandbox:sandbox /app/runtime_server.py
 
 WORKDIR /workspace

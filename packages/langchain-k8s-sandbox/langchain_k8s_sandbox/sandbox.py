@@ -20,16 +20,21 @@ Design decisions:
 
 from __future__ import annotations
 
-import shlex
 import threading
 from datetime import UTC
 from typing import Any
 
 import structlog
 from deepagents.backends.protocol import (
+    EditResult,
     ExecuteResponse,
     FileDownloadResponse,
     FileUploadResponse,
+    GlobResult,
+    GrepResult,
+    LsResult,
+    ReadResult,
+    WriteResult,
 )
 from deepagents.backends.sandbox import BaseSandbox
 
@@ -216,84 +221,71 @@ class K8sSandbox(BaseSandbox):
             truncation status.
         """
         sandbox = self._ensure_sandbox()
-        effective_timeout = timeout or 300
-
-        sh_command = f"sh -c {shlex.quote(command)}"
-
+        deadline = 300 if timeout is None else timeout
+        if deadline <= 0 or deadline > 3600:
+            raise ValueError("Command deadline must be within 3600 seconds")
         try:
-            result = sandbox.commands.run(sh_command, timeout=effective_timeout)
-        except Exception as e:
-            logger.error("K8s sandbox execute failed", error=str(e))
-            return ExecuteResponse(
-                output=f"Error: {e}",
-                exit_code=-1,
-                truncated=False,
-            )
+            result = sandbox.connector.send_request(
+                "POST", "execute", json={"command": command, "timeout": deadline}, timeout=deadline + 5
+            ).json()
+        except Exception:
+            # The response may have been lost while work was still running.
+            self.terminate()
+            raise RuntimeError("Sandbox command outcome unavailable") from None
 
-        output = result.stdout
-        if result.stderr:
-            output = f"{output}\n{result.stderr}" if output else result.stderr
+        if result.get("timed_out"):
+            self.terminate()
+            if self._teardown_status != "complete":
+                raise RuntimeError("Command deadline exceeded; sandbox teardown pending")
+        output = "\n".join(part for part in (result["stdout"], result["stderr"]) if part)
+        return ExecuteResponse(output=output, exit_code=result["exit_code"], truncated=result.get("truncated", False))
 
-        return ExecuteResponse(
-            output=output,
-            exit_code=result.exit_code,
-            truncated=False,
-        )
+    def _files(self, op: str, path: str | None, **params: Any) -> dict:
+        sandbox = self._ensure_sandbox()
+        return sandbox.connector.send_request(
+            "POST", "workspace/files", json={"op": op, "path": path, **params}, timeout=60
+        ).json()
+
+    def ls(self, path: str) -> LsResult:
+        return LsResult(**self._files("ls", path))
+
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+        return ReadResult(**self._files("read", file_path, offset=offset, limit=limit))
+
+    def write(self, file_path: str, content: str) -> WriteResult:
+        return WriteResult(**self._files("write", file_path, content=content))
+
+    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
+        return EditResult(**self._files("edit", file_path, old=old_string, new=new_string, replace_all=replace_all))
+
+    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        return GlobResult(**self._files("glob", path, pattern=pattern))
+
+    def grep(self, pattern: str, path: str | None = None, glob: str | None = None, *, max_count: int | None = None) -> GrepResult:
+        return GrepResult(**self._files("grep", path, pattern=pattern, glob=glob, max_count=max_count))
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        """Upload files to the sandbox via base64 encoding through execute().
-
-        v1 uses BaseSandbox's default approach of piping through execute().
-        v2 may use the SDK's native file upload API when available.
-        """
-        return self._upload_files_via_execute(files)
-
-    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        """Download files from the sandbox via base64 encoding through execute().
-
-        v1 uses BaseSandbox's default approach of piping through execute().
-        v2 may use the SDK's native file download API when available.
-        """
-        return self._download_files_via_execute(paths)
-
-    def _upload_files_via_execute(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        """Upload files by base64-encoding and piping through execute()."""
-        import base64
-
-        results: list[FileUploadResponse] = []
-        for file_path, content in files:
-            encoded = base64.b64encode(content).decode("ascii")
-            quoted_path = shlex.quote(file_path)
-            cmd = f"mkdir -p $(dirname {quoted_path}) && echo '{encoded}' | base64 -d > {quoted_path}"
-            resp = self.execute(cmd)
-            if resp.exit_code == 0:
-                results.append(FileUploadResponse(path=file_path))
-            else:
-                logger.warning(
-                    "K8s sandbox upload failed",
-                    path=file_path,
-                    exit_code=resp.exit_code,
-                    output=resp.output.strip(),
-                )
-                results.append(FileUploadResponse(path=file_path, error="is_directory"))
+        sandbox = self._ensure_sandbox()
+        results = []
+        for path, data in files:
+            try:
+                if len(data) > 8 * 1024 * 1024:
+                    raise ValueError("File exceeds upload limit")
+                sandbox.connector.send_request("POST", "upload", files={"file": (path, data)}, timeout=60)
+                results.append(FileUploadResponse(path=path))
+            except Exception:
+                results.append(FileUploadResponse(path=path, error="invalid_path"))
         return results
 
-    def _download_files_via_execute(self, paths: list[str]) -> list[FileDownloadResponse]:
-        """Download files by base64-encoding through execute()."""
-        import base64
-
-        results: list[FileDownloadResponse] = []
-        for file_path in paths:
-            quoted_path = shlex.quote(file_path)
-            resp = self.execute(f"base64 {quoted_path}")
-            if resp.exit_code == 0 and resp.output.strip():
-                try:
-                    content = base64.b64decode(resp.output.strip())
-                    results.append(FileDownloadResponse(path=file_path, content=content))
-                except Exception:
-                    results.append(FileDownloadResponse(path=file_path, error="invalid_path"))
-            else:
-                results.append(FileDownloadResponse(path=file_path, error="file_not_found"))
+    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+        sandbox = self._ensure_sandbox()
+        results = []
+        for path in paths:
+            try:
+                content = sandbox.files.read(path)
+                results.append(FileDownloadResponse(path=path, content=content))
+            except Exception:
+                results.append(FileDownloadResponse(path=path, error="file_not_found"))
         return results
 
     @property

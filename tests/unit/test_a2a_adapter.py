@@ -210,7 +210,7 @@ class TestA2APerAgentCardRoute:
         from server.app.storage.config_store import DefaultConfigStore
 
         app = FastAPI()
-        settings = MagicMock()
+        settings = MagicMock(rate_limit_per_minute=60, rate_limit_burst=10, rate_limit_max_buckets=64)
         settings.scope_keys = ["user"]
         config_store = DefaultConfigStore(MemoryConfigRegistry())
         await config_store.upsert_agent(
@@ -254,7 +254,7 @@ class TestA2APerAgentCardRoute:
         from server.app.storage.config_store import DefaultConfigStore
 
         app = FastAPI()
-        settings = MagicMock()
+        settings = MagicMock(rate_limit_per_minute=60, rate_limit_burst=10, rate_limit_max_buckets=64)
         settings.scope_keys = ["user"]
         config_store = DefaultConfigStore(MemoryConfigRegistry())
         await config_store.upsert_agent(
@@ -295,7 +295,7 @@ class TestA2APerAgentCardRoute:
         from server.app.storage.config_store import DefaultConfigStore
 
         app = FastAPI()
-        settings = MagicMock()
+        settings = MagicMock(rate_limit_per_minute=60, rate_limit_burst=10, rate_limit_max_buckets=64)
         settings.scope_keys = []
         config_store = DefaultConfigStore(MemoryConfigRegistry())
         public_url = "https://opaque.agents.example.com/a2a"

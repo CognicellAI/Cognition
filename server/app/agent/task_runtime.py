@@ -60,6 +60,7 @@ class SubmitTask:
     parent_message_id: str | None = None
     workspace_path: str | None = None
     session_config: SessionConfig = field(default_factory=SessionConfig)
+    input_message: TaskInput | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     task_id: str | None = None
 
@@ -76,6 +77,7 @@ class ContinueTask:
     message_id: str | None = None
     parent_message_id: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    input_message: TaskInput | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +147,15 @@ class TaskInputPart:
 
 
 @dataclass(frozen=True)
+class TaskInput:
+    message_id: str
+    parts: Sequence[TaskInputPart]
+    metadata: dict[str, Any]
+    extensions: Sequence[str]
+    reference_task_ids: Sequence[str]
+
+
+@dataclass(frozen=True)
 class TaskPage:
     """Cursor page of durable runtime tasks."""
 
@@ -154,6 +165,8 @@ class TaskPage:
 
 def _admission_digest(command: SubmitTask | ContinueTask) -> str:
     data = asdict(command)
+    if command.input_message is None:
+        data.pop("input_message", None)
     if isinstance(command, SubmitTask):
         data["session_config"] = command.session_config.model_dump(mode="json")
         # Adapters may allocate a fresh candidate ID before checking for a retry.
@@ -196,7 +209,8 @@ class AgentTaskRuntime:
         """Create or idempotently recover a new task execution."""
         async with self._store.transaction(command.effective_scope) as store:
             runtime = self._using_store(store)
-            return await runtime._submit(command)
+            execution = await runtime._submit(command)
+            return await runtime._accept_parts(execution, command.input_message)
 
     async def _submit(self, command: SubmitTask) -> TaskExecution:
         with operation("cognition.task.admission"):
@@ -262,7 +276,8 @@ class AgentTaskRuntime:
         """Create a new attempt under an input/auth-interrupted task."""
         async with self._store.transaction(command.effective_scope) as store:
             runtime = self._using_store(store)
-            return await runtime._continue_task(command)
+            execution = await runtime._continue_task(command)
+            return await runtime._accept_parts(execution, command.input_message)
 
     async def _continue_task(self, command: ContinueTask) -> TaskExecution:
         with operation("cognition.task.admission"):
@@ -642,17 +657,12 @@ class AgentTaskRuntime:
             )
         return updated
 
-    async def persist_input_parts(
-        self,
-        execution: TaskExecution,
-        parts: Sequence[TaskInputPart],
-        *,
-        message_id: str,
-        message_metadata: dict[str, Any] | None = None,
-        message_extensions: Sequence[str] = (),
-        reference_task_ids: Sequence[str] = (),
-    ) -> RuntimeTask:
-        """Persist lossless input Parts under the execution's exact scope."""
+    async def _accept_parts(self, execution: TaskExecution, message: TaskInput | None) -> TaskExecution:
+        if message is None or execution.reused:
+            return execution
+        parts = message.parts
+        message_id, message_metadata = message.message_id, message.metadata
+        message_extensions, reference_task_ids = message.extensions, message.reference_task_ids
         current = await self._require_task(
             execution.task.id,
             execution.task.agent_name,
@@ -701,6 +711,16 @@ class AgentTaskRuntime:
                 task_id=current.id,
             )
 
+        await self.projection.append_event(
+            execution.run,
+            "part.input.persisted",
+            payload={"count": len(parts)},
+            visibility="internal",
+        )
+        return TaskExecution(updated, execution.session, execution.run, execution.user_message)
+
+    async def materialize_input_artifacts(self, execution: TaskExecution, parts: Sequence[TaskInputPart]) -> None:
+        """Publish input file artifacts after the relational admission transaction commits."""
         if self._artifact_store is not None:
             from server.app.storage.config_models import ArtifactDefinition
 
@@ -721,13 +741,7 @@ class AgentTaskRuntime:
                         source="api",
                     )
                 )
-        await self.projection.append_event(
-            execution.run,
-            "part.input.persisted",
-            payload={"count": len(parts)},
-            visibility="internal",
-        )
-        return updated
+
 
     async def _begin_execution(
         self,
@@ -755,7 +769,7 @@ class AgentTaskRuntime:
                 session=session,
                 effective_scope=task.effective_scope,
                 idempotency_key=idempotency_key,
-                metadata={**metadata, "task_id": task.id},
+                metadata={**metadata, "task_id": task.id, "dispatch_status": "pending"},
                 task_id=task.id,
                 parent_run_id=parent_run_id,
                 agent_revision=manifest.agent_revision,

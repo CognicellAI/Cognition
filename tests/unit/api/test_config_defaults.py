@@ -53,7 +53,13 @@ def test_get_agent_defaults() -> None:
     assert response.json()["permissions"] == []
 
 
-def test_patch_agent_defaults() -> None:
+def test_patch_agent_defaults(monkeypatch) -> None:
+    from server.app.capability_bindings import AsyncDelegateBinding
+    from server.app.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), "async_delegate_bindings", [
+        AsyncDelegateBinding(scope={}, url="https://delegate.test", graph_id="research_graph")
+    ])
     response = client.patch(
         "/config/defaults/agent",
         json={
@@ -77,6 +83,7 @@ def test_patch_agent_defaults() -> None:
                     "name": "researcher",
                     "description": "Runs long research tasks",
                     "graph_id": "research_graph",
+                    "url": "https://delegate.test",
                 }
             ],
             "context_policy": {

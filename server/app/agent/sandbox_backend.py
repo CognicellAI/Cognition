@@ -12,6 +12,7 @@ provides K8s-native isolation for production deployments on Kubernetes.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import os
@@ -74,19 +75,22 @@ class CognitionLocalSandboxBackend(LocalShellBackend, SandboxBackendProtocol):
                            Defaults to [".cognition"].
         """
         sandbox_env = {
-            "GH_TOKEN": os.environ.get("GH_TOKEN", ""),
             "COGNITION_WORKSPACE_ROOT": str(Path(root_dir).resolve()),
             "HOME": os.environ.get("HOME", "/home/cognition"),
             "PATH": os.environ.get("PATH", ""),
         }
 
-        # LocalShellBackend virtual_mode rewrites absolute paths like /workspace/... into
-        # <root>/workspace/... which breaks file tools after repo clone. Keep local shell
-        # semantics and env control, but disable virtual_mode so file tools and execute()
-        # resolve the same concrete paths.
-        super().__init__(root_dir=root_dir, virtual_mode=False, env=sandbox_env, inherit_env=False)
+        super().__init__(root_dir=root_dir, virtual_mode=True, env=sandbox_env, inherit_env=False)
         self._id = sandbox_id or f"cognition-local-{id(self)}"
         self._protected_paths = protected_paths or [".cognition"]
+
+    def _resolve_path(self, key: str) -> Path:
+        # Preserve concrete workspace paths emitted by local tools and map
+        # virtual paths under that same root.
+        path = Path(key)
+        if path.is_absolute() and path.is_relative_to(self.cwd):
+            key = str(path.relative_to(self.cwd))
+        return super()._resolve_path(key)
 
     @property
     def workspace_root(self) -> str:
@@ -164,22 +168,69 @@ class CognitionLocalSandboxBackend(LocalShellBackend, SandboxBackendProtocol):
         """Return the unique identifier for this sandbox."""
         return self._id
 
-    def write(self, file_path: str, content: str) -> Any:
-        """Write content to file with protected path check.
+    def _local_file(self, op: str, path: str | None, **params: Any) -> dict[str, Any]:
+        from server.app.execution.workspace_files import operate
 
-        Args:
-            file_path: File path to write to.
-            content: Content to write.
+        key = path or "."
+        if op in {"write", "edit", "upload"} and self._is_protected_path(key):
+            raise PermissionError(f"Writing to protected path is not allowed: {key}")
+        # Deep Agents accepts both a virtual absolute path and a concrete local workspace path.
+        location = PurePosixPath(key)
+        if location.is_absolute() and not location.is_relative_to(self.cwd):
+            location = location.relative_to("/")
+        try:
+            return operate(str(self.cwd), {"path": str(location), "op": op, **params})
+        except FileNotFoundError:
+            return {"error": "file_not_found"}
+        except (OSError, ValueError):
+            return {"error": "invalid_path"}
 
-        Returns:
-            WriteResult from the parent class.
+    def write(self, file_path: str, content: str) -> WriteResult:
+        return WriteResult(**self._local_file("write", file_path, content=content))
 
-        Raises:
-            PermissionError: If the path is protected.
-        """
-        if self._is_protected_path(file_path):
-            raise PermissionError(f"Writing to protected path is not allowed: {file_path}")
-        return super().write(file_path, content)
+    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
+        return EditResult(**self._local_file("edit", file_path, old=old_string, new=new_string, replace_all=replace_all))
+
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+        return ReadResult(**self._local_file("read", file_path, offset=offset, limit=limit))
+
+    def ls(self, path: str) -> LsResult:
+        return LsResult(**self._local_file("ls", path))
+
+    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        return GlobResult(**self._local_file("glob", path, pattern=pattern))
+
+    def grep(self, pattern: str, path: str | None = None, glob: str | None = None, *,
+             max_count: int | None = None, context_lines: int = 0) -> GrepResult:
+        return GrepResult(**self._local_file("grep", path, pattern=pattern, glob=glob,
+                                            max_count=max_count, context_lines=context_lines))
+
+    async def agrep(self, pattern: str, path: str | None = None, glob: str | None = None, *,
+                    max_count: int | None = None, context_lines: int = 0) -> GrepResult:
+        return await asyncio.to_thread(self.grep, pattern, path, glob, max_count=max_count, context_lines=context_lines)
+
+    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+        results = []
+        for path in paths:
+            result = self._local_file("download", path)
+            results.append(FileDownloadResponse(path=path, content=base64.b64decode(result["data"]) if "data" in result else None,
+                                                error=result.get("error")))
+        return results
+
+    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        from server.app.execution.workspace_files import FILE_LIMIT
+
+        results = []
+        for path, data in files:
+            if len(data) > FILE_LIMIT:
+                results.append(FileUploadResponse(path=path, error="invalid_path"))
+            else:
+                try:
+                    result = self._local_file("upload", path, data=base64.b64encode(data).decode())
+                    results.append(FileUploadResponse(path=path, error=result.get("error")))
+                except PermissionError:
+                    results.append(FileUploadResponse(path=path, error="permission_denied"))
+        return results
 
 
 class CognitionDockerSandboxBackend(FilesystemBackend, SandboxBackendProtocol):
@@ -1317,19 +1368,15 @@ class CognitionKubernetesSandboxBackend(SandboxBackendProtocol):
         backend = self._get_backend()
         return cast(list[Any], backend.upload_files(files))
 
-    def terminate(self) -> None:
-        """Terminate the K8s sandbox and clean up resources.
+    @property
+    def runtime_metadata(self) -> dict[str, Any]:
+        return self._backend.runtime_metadata if self._backend is not None else {"teardown_status": "complete"}
 
-        Safe to call multiple times. Subsequent ``execute()`` calls after
-        terminate will create a new sandbox.
-        """
+    def terminate(self) -> None:
+        """Retain the handle until the provider observes removal."""
         if self._backend is not None:
-            try:
-                self._backend.terminate()
-                logger.info("K8s sandbox terminated", sandbox_id=self._id)
-            except Exception as e:
-                logger.warning("K8s sandbox terminate failed", error=str(e))
-            finally:
+            self._backend.terminate()
+            if self._backend.runtime_metadata.get("teardown_status") in {"complete", "skipped"}:
                 self._backend = None
 
 

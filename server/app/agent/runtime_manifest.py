@@ -91,7 +91,11 @@ async def resolve_runtime_manifest(
                 provider_identity["digest"] = canonical_json_digest(
                     provider.model_dump(mode="json")
                 )
-    except LLMProviderConfigError:
+    except LLMProviderConfigError as exc:
+        # Embedded protocol-only runtimes may execute via an external manager.
+        # Only the absence of any model selection is compatible with that path.
+        if exc.details.get("provider") != "none":
+            raise
         provider_identity = None
 
     sandbox_profile_identity: dict[str, Any] | None = None

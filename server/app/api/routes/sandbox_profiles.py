@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
 
+from server.app.agent.capability_policy import admit_profile
 from server.app.api.dependencies import get_config_store, get_scope_dep
 from server.app.api.models import (
     SandboxProfileCreate,
@@ -11,7 +12,10 @@ from server.app.api.models import (
     SandboxProfileUpdate,
 )
 from server.app.api.scoping import SessionScope
+from server.app.capability_bindings import CapabilityDeniedError
+from server.app.settings import get_settings
 from server.app.storage.config_models import SandboxProfile
+from server.app.storage.config_registry import ConfigRevisionConflictError
 from server.app.storage.config_store import ConfigStore
 
 router = APIRouter(prefix="/sandbox/profiles", tags=["sandbox"])
@@ -95,7 +99,13 @@ async def register_sandbox_profile(
         )
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail="Invalid sandbox profile") from exc
-    await config_store.upsert_sandbox_profile(profile)
+    try:
+        admit_profile(profile, profile.default_execution_role_arn, scope.get_all(), get_settings())
+        await config_store.upsert_sandbox_profile(profile)
+    except CapabilityDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Sandbox binding unavailable") from exc
+    except ConfigRevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail="Configuration ownership conflict") from exc
     return _to_response(profile)
 
 
@@ -173,7 +183,13 @@ async def update_sandbox_profile(
         )
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail="Invalid sandbox profile") from exc
-    await config_store.upsert_sandbox_profile(profile)
+    try:
+        admit_profile(profile, profile.default_execution_role_arn, scope.get_all(), get_settings())
+        await config_store.upsert_sandbox_profile(profile)
+    except CapabilityDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Sandbox binding unavailable") from exc
+    except ConfigRevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail="Configuration ownership conflict") from exc
     return _to_response(profile)
 
 

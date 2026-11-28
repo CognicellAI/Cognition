@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from server.app.agent.resolver import RuntimeResolver
+from server.app.agent.resolver import RuntimeResolver, SelectedModelTarget
+from server.app.capability_bindings import ProviderBinding
 from server.app.models import Session, SessionConfig, SessionStatus
 
 
@@ -41,6 +42,13 @@ class _MockProviderConfig:
 
 def _make_resolver(store: Any = None) -> RuntimeResolver:
     settings = MagicMock()
+    settings.provider_bindings = {
+        "prov-1": ProviderBinding(scope={}, provider="openai_compatible", models=["google/gemini-3-flash-preview"],
+            base_url="https://api.example.com/v1", api_key_env="MY_CUSTOM_API_KEY"),
+        "openai": ProviderBinding(scope={}, provider="openai", models=["gpt-4o"]),
+        **{host: ProviderBinding(scope={}, provider="openai_compatible", models=["shared-model"],
+            base_url=f"https://{host}.example/v1", api_key_env="MY_CUSTOM_API_KEY") for host in ("one", "two")},
+    }
     settings.openai_api_key = None
     settings.openai_api_base = None
     settings.openai_compatible_api_key = MagicMock()
@@ -199,7 +207,7 @@ class TestResolveModelConfig:
             "select_model_target_for_session",
             new=AsyncMock(
                 side_effect=[
-                    MagicMock(
+                    SelectedModelTarget(
                         provider="openai_compatible",
                         model_id="shared-model",
                         api_key_env="MY_CUSTOM_API_KEY",
@@ -209,7 +217,7 @@ class TestResolveModelConfig:
                         max_retries=2,
                         timeout=30,
                     ),
-                    MagicMock(
+                    SelectedModelTarget(
                         provider="openai_compatible",
                         model_id="shared-model",
                         api_key_env="MY_CUSTOM_API_KEY",
@@ -245,7 +253,7 @@ class TestResolveModelConfig:
                 resolver,
                 "select_model_target_for_session",
                 new=AsyncMock(
-                    return_value=MagicMock(
+                    return_value=SelectedModelTarget(
                         provider="openai",
                         model_id="gpt-4o",
                         api_key_env=None,

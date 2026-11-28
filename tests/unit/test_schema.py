@@ -33,7 +33,9 @@ class TestSchemaDefinitions:
         assert "runtime_tasks" in table_names
         assert "mcp_oauth_state" in table_names
         assert "mcp_readiness" in table_names
-        assert len(table_names) == 10
+        assert "rate_budgets" in table_names
+        assert "mcp_oauth_handoffs" in table_names
+        assert len(table_names) == 12
 
     def test_sessions_table_columns(self) -> None:
         """Test sessions table has expected columns."""

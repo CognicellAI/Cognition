@@ -71,7 +71,7 @@ from server.app.agent.runtime import (
     _resolve_middleware as _resolve_single_middleware,
 )
 from server.app.agent.usage import ProviderUsageAggregator
-from server.app.declarative import OutputFormat
+from server.app.declarative import MiddlewareSpec, OutputFormat
 from server.app.exceptions import LLMProviderConfigError
 from server.app.observability import (
     CONTEXT_EVENT_COUNT,
@@ -84,6 +84,7 @@ from server.app.storage.common import canonical_json_digest
 from server.app.storage.config_models import SandboxProfile
 from server.app.storage.config_store import ConfigStore
 from server.app.storage.factory import create_storage_backend
+from server.app.storage.scoped_state import ScopedStore, SessionCheckpointer
 from server.app.telemetry import operation
 
 logger = structlog.get_logger(__name__)
@@ -515,6 +516,7 @@ class DeepAgentStreamingService:
                 "name": subagent.name,
                 "description": subagent.description or "",
                 "system_prompt": subagent.system_prompt,
+                **({"config": subagent.config.model_dump(exclude_none=True)} if subagent.config else {}),
                 **(
                     {
                         "permissions": [
@@ -653,9 +655,12 @@ class DeepAgentStreamingService:
             )
 
             # Get checkpointer from storage backend
-            checkpointer = await self.storage_backend.get_checkpointer()
+            if session is None or session.thread_id != thread_id:
+                raise ValueError("Checkpoint owner unavailable at exact session scope")
+            checkpointer = SessionCheckpointer(await self.storage_backend.get_checkpointer(), session.thread_id)
 
-            store = await self.storage_backend.get_store()
+            raw_store = await self.storage_backend.get_store()
+            store = ScopedStore(raw_store, effective_scope or {}) if raw_store is not None else None
 
             from server.app.agent.cognition_agent import CognitionContext
 
@@ -951,8 +956,11 @@ class DeepAgentStreamingService:
                 provider,
                 model_id,
             )
-            checkpointer = await self.storage_backend.get_checkpointer()
-            store = await self.storage_backend.get_store()
+            if session is None or session.thread_id != thread_id:
+                raise ValueError("Checkpoint owner unavailable at exact session scope")
+            checkpointer = SessionCheckpointer(await self.storage_backend.get_checkpointer(), session.thread_id)
+            raw_store = await self.storage_backend.get_store()
+            store = ScopedStore(raw_store, effective_scope or {}) if raw_store is not None else None
 
             from server.app.agent.cognition_agent import CognitionContext
 

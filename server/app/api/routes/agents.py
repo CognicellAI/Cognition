@@ -3,7 +3,9 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from pydantic import ValidationError
 
+from server.app.agent.capability_policy import admit_definition
 from server.app.agent.definition import A2AConfig, AgentDefinition
 from server.app.api.dependencies import (
     get_config_store,
@@ -20,7 +22,9 @@ from server.app.api.models import (
     McpServerReadinessResponse,
 )
 from server.app.api.scoping import SessionScope
+from server.app.capability_bindings import CapabilityDeniedError
 from server.app.observability import SCOPE_ACCESS_DENIED_TOTAL
+from server.app.settings import get_settings
 from server.app.storage.common import canonical_json_digest
 from server.app.storage.config_models import AgentConfigRecord
 from server.app.storage.config_registry import ConfigRevisionConflictError
@@ -299,6 +303,7 @@ async def create_agent(
                 for name, config in body.interrupt_on.items()
             }
         effective_scope = _trusted_agent_scope(body.scope, scope, response)
+        await admit_definition(AgentDefinition.model_validate(definition_data), effective_scope, config_store, get_settings())
         record = await config_store.upsert_agent(
             body.name,
             effective_scope,
@@ -314,6 +319,10 @@ async def create_agent(
         result = _agent_to_response(agent_def, record)
         response.headers["ETag"] = _etag(result.revision, result.definition_digest)
         return result
+    except CapabilityDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Capability binding unavailable") from exc
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid Agent configuration") from exc
     except ConfigRevisionConflictError as exc:
         raise HTTPException(status_code=412, detail=str(exc)) from exc
     except HTTPException:
@@ -402,6 +411,7 @@ async def update_agent(
             )
         data.update(updates)
 
+        await admit_definition(AgentDefinition.model_validate(data), agent_scope, config_store, get_settings())
         record = await config_store.upsert_agent(
             name,
             agent_scope,
@@ -419,6 +429,10 @@ async def update_agent(
             result_response.definition_digest,
         )
         return result_response
+    except CapabilityDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Capability binding unavailable") from exc
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid Agent configuration") from exc
     except ConfigRevisionConflictError as exc:
         raise HTTPException(status_code=412, detail=str(exc)) from exc
     except HTTPException:
@@ -443,5 +457,9 @@ async def delete_agent(
             scope_dict,
             expected_revision=_if_match_revision(if_match),
         )
+    except CapabilityDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Capability binding unavailable") from exc
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid Agent configuration") from exc
     except ConfigRevisionConflictError as exc:
         raise HTTPException(status_code=412, detail=str(exc)) from exc

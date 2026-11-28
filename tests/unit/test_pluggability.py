@@ -16,6 +16,14 @@ from server.app.settings import Settings
 from server.app.storage.config_models import GlobalAgentDefaults
 
 
+@dataclass
+class _ModelRequest:
+    tools: list[Any]
+
+    def override(self, **overrides: Any) -> _ModelRequest:
+        return replace(self, **overrides)
+
+
 class _DefaultsOnlyConfigStore:
     config_registry = None
 
@@ -51,7 +59,7 @@ async def test_create_cognition_agent_pluggability():
         args, kwargs = mock_create.call_args
         assert kwargs["memory"] == ["TEST_MEMORY.md"]
         assert kwargs["skills"] == [str(Path(".").resolve() / "skills")]
-        assert len(kwargs["subagents"]) == 1
+        assert [s["name"] for s in kwargs["subagents"]] == ["test-subagent", "general-purpose"]
         sa = kwargs["subagents"][0]
         assert sa["name"] == "test-subagent"
         assert sa["system_prompt"] == "..."
@@ -345,6 +353,7 @@ async def test_async_subagents_are_passed_to_deep_agents_subagents():
             CognitionAgentParams(
                 project_path=".",
                 model="mock:model",
+                settings=Settings(unsafe_local_execution=True, async_delegate_bindings=[{"scope": {}, "url": "https://agents.example.com", "graph_id": "research_graph"}]),
                 async_subagents=[
                     AsyncSubagentConfig(
                         name="researcher",

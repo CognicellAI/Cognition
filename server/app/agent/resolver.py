@@ -205,8 +205,7 @@ class RuntimeResolver:
                 kwargs["stream_usage"] = True
                 if resolved_key:
                     kwargs["api_key"] = resolved_key
-                if base_url or self._settings.openai_api_base:
-                    kwargs["base_url"] = base_url or self._settings.openai_api_base
+                kwargs["base_url"] = base_url or self._settings.openai_api_base or "https://api.openai.com/v1"
                 if temperature is not None:
                     kwargs["temperature"] = temperature
                 if max_tokens is not None:
@@ -218,7 +217,7 @@ class RuntimeResolver:
                 return cast(BaseChatModel, init_chat_model(model_id, **kwargs))
 
             elif provider == "anthropic":
-                kwargs = {"model_provider": "anthropic"}
+                kwargs = {"model_provider": "anthropic", "base_url": base_url or "https://api.anthropic.com"}
                 if api_key:
                     kwargs["api_key"] = api_key
                 if temperature is not None:
@@ -269,7 +268,8 @@ class RuntimeResolver:
                 return cast(BaseChatModel, init_chat_model(model_id, **compat_kwargs))
 
             elif provider == "google_genai":
-                kwargs = {"model_provider": "google_genai"}
+                kwargs = {"model_provider": "google_genai", "vertexai": False,
+                          "base_url": base_url or "https://generativelanguage.googleapis.com"}
                 if api_key:
                     kwargs["api_key"] = api_key
                 if temperature is not None:
@@ -305,7 +305,7 @@ class RuntimeResolver:
         except Exception as exc:
             raise LLMProviderConfigError(
                 provider=provider,
-                reason=str(exc),
+                reason="Provider construction failed",
             ) from exc
 
     def _build_bedrock_model(
@@ -323,6 +323,7 @@ class RuntimeResolver:
 
         resolved_region = region or self._settings.aws_region
         botocore_config = Config(
+            ignore_configured_endpoint_urls=True,
             read_timeout=timeout or 120,
             connect_timeout=10,
             retries={"max_attempts": max_retries + 1, "mode": "standard"}
@@ -348,7 +349,7 @@ class RuntimeResolver:
         if resolved_role_arn:
             import boto3
 
-            sts = boto3.client("sts", region_name=resolved_region)
+            sts = boto3.client("sts", region_name=resolved_region, config=botocore_config)
             assumed = sts.assume_role(
                 RoleArn=resolved_role_arn,
                 RoleSessionName="cognition-bedrock-session",
@@ -468,6 +469,24 @@ class RuntimeResolver:
             agent_def=agent_def,
             scope=scope,
         )
+
+    def declared_target(self, provider: str | None, model: str | None, scope: dict[str, str]) -> SelectedModelTarget:
+        """Resolve a named binding or an unambiguous model-only declaration."""
+        if not model:
+            raise LLMProviderConfigError(provider=provider or "none", reason="A model is required")
+        grants = self._settings.provider_bindings
+        named = grants.get(provider) if provider and isinstance(grants, dict) else None
+        if named is not None:
+            matches = [(provider, named)] if named.admits(scope) and model in named.models else []
+        elif provider:
+            return SelectedModelTarget(provider=provider, model_id=model)
+        else:
+            matches = [(key, grant) for key, grant in grants.items() if grant.admits(scope) and model in grant.models]
+        if len(matches) != 1:
+            raise LLMProviderConfigError(provider=provider or "selection", reason="Provider binding unavailable")
+        key, grant = matches[0]
+        return SelectedModelTarget(provider=grant.provider, model_id=model, provider_id=key,
+            base_url=grant.base_url, api_key_env=grant.api_key_env, region=grant.region, role_arn=grant.role_arn)
 
     def admit_target(self, target: SelectedModelTarget, scope: dict[str, str], *, require_credential: bool = True) -> None:
         """Check the effective destination and credential together before credential lookup."""
@@ -666,23 +685,8 @@ class RuntimeResolver:
                 model_id=mod,
             )
 
-        if agent_def and agent_def.config and agent_def.config.provider:
-            provider = agent_def.config.provider
-            model_id = agent_def.config.model
-            if not model_id:
-                raise LLMProviderConfigError(
-                    provider=provider,
-                    reason=(
-                        "Agent config specifies provider but no model. "
-                        "Set AgentConfig.model alongside AgentConfig.provider."
-                    ),
-                )
-            logger.debug(
-                "Using agent-level provider override",
-                provider=provider,
-                model=model_id,
-            )
-            return SelectedModelTarget(provider=provider, model_id=model_id)
+        if agent_def and agent_def.config and (agent_def.config.provider or agent_def.config.model):
+            return self.declared_target(agent_def.config.provider, agent_def.config.model, scope or {})
 
         if self._store is None:
             raise LLMProviderConfigError(

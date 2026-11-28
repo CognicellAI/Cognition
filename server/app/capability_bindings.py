@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -42,9 +43,10 @@ class SandboxBinding(ScopeGrant):
 class AsyncDelegateBinding(ScopeGrant):
     url: str
     graph_id: str
+    api_key_env: Literal["LANGGRAPH_API_KEY", "LANGSMITH_API_KEY", "LANGCHAIN_API_KEY"] | None = None
 
 
-class CapabilityDenied(ValueError):
+class CapabilityDeniedError(ValueError):
     """A capability selection exceeds the deployment's grant."""
 
 
@@ -59,14 +61,18 @@ def admit_mcp(
         and grant.auth_type == kind and grant.credential == credential
     ]
     if len(matches) != 1:
-        raise CapabilityDenied("MCP binding unavailable")
+        raise CapabilityDeniedError("MCP binding unavailable")
     return matches[0]
 
 
 def admit_delegate(
     bindings: list[AsyncDelegateBinding], url: str | None, graph_id: str, scope: dict[str, str],
 ) -> None:
-    if url is None or not any(
-        grant.admits(scope) and grant.url == url and grant.graph_id == graph_id for grant in bindings
-    ):
-        raise CapabilityDenied("Remote delegate binding unavailable")
+    # The pinned remote executor loads the first populated SDK credential at dispatch.
+    # Bind that selection explicitly even for deployments that use LangSmith solely for tracing.
+    selected = next((name for name in ("LANGGRAPH_API_KEY", "LANGSMITH_API_KEY", "LANGCHAIN_API_KEY")
+                     if os.environ.get(name)), None)
+    grants = [grant for grant in bindings if grant.admits(scope) and grant.url == url and
+              grant.graph_id == graph_id and grant.api_key_env == selected]
+    if len(grants) != 1:
+        raise CapabilityDeniedError("Remote delegate binding unavailable")

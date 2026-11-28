@@ -417,6 +417,8 @@ class SubagentDefinition(BaseModel):
         config: Runtime configuration overrides.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., min_length=1, max_length=100)
     description: str | None = Field(default=None)
     system_prompt: str = Field(..., min_length=1)
@@ -515,26 +517,6 @@ class AgentDefinition(BaseModel):
         for memory_path in v:
             if not memory_path:
                 raise ValueError("Memory path cannot be empty")
-        return v
-
-    @field_validator("middleware")
-    @classmethod
-    def validate_middleware(cls, v: list[str | dict[str, Any]]) -> list[str | dict[str, Any]]:
-        """Validate middleware class paths or dict specs."""
-        for item in v:
-            if isinstance(item, str):
-                if not item:
-                    raise ValueError("Middleware path cannot be empty")
-                parts = item.split(".")
-                if len(parts) < 2:
-                    raise ValueError(f"Middleware path must be a valid Python class path: {item}")
-            elif isinstance(item, dict):
-                if "name" not in item:
-                    raise ValueError("Middleware dict must have a 'name' field")
-            else:
-                raise ValueError(
-                    f"Middleware must be a string path or dict spec, got: {type(item)}"
-                )
         return v
 
     def to_yaml(self) -> str:

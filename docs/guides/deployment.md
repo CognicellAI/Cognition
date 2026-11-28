@@ -457,3 +457,29 @@ scrape_configs:
 3. Rolling restart: `docker-compose up -d --no-deps cognition`
 
 The `StorageBackend.initialize()` call at startup is idempotent — it is safe to run against an existing database.
+
+## Runtime hardening branch cutover
+
+The implementation branch starts from `f096674`. Treat one replica as the chart default. Explicit replica and autoscaler settings override it. Use PostgreSQL for shared runtime state. The multi-process, Kubernetes and MicroVM acceptance gates are tracked in the [roadmap](https://github.com/CognicellAI/Cognition/blob/main/ROADMAP.md).
+
+### Database and session recovery
+
+Stop writers, drain pending OAuth callbacks, and take a restorable database backup together with the deployment configuration and MCP OAuth encryption key. Run `alembic -c server/alembic.ini upgrade head` once using the runtime environment and its database URL. Start the new writers after the migration succeeds.
+
+- Revision 008 backfills session keys from legacy metadata and reports conflicting session and run IDs before installing uniqueness constraints. Inspect the reported records with their owners before retry. Legacy requests lack a body digest. A retry of a legacy session key can recover the original session for the same Agent. New session requests also compare the immutable request digest.
+- Revision 009 adds token buckets. On PostgreSQL, replicas debit the same table using database time. Configure the same rate, burst and bucket ceiling on every replica. Database failure stops protected requests. SQLite and memory keep process-local budgets.
+- Revision 010 adds expiring OAuth handoffs. All replicas need the same encryption key, redirect URI and MCP grants. A callback consumes its state once within the initiating scope. An `exchange_uncertain` result can indicate a lost response from the token endpoint. After expiry, begin fresh authorization. Avoid retrying that exchange. Terminal handoffs retain a status projection until expiry.
+- Revision 011 checks that each checkpoint thread has a unique session owner. Old checkpoint IDs remain usable under their original owner. Graph Store writes use a reserved `cognition-scope-v1` namespace. Unattributed legacy Store entries stay outside the graph view. Verify the owner before copying any required entries into its new namespace. Back up Store and checkpoint tables before cutover and halt on an ambiguous owner.
+- For rollback after new writes, stop writers and restore the coordinated snapshot. A schema downgrade alone cannot reinstate consumed authorization codes, request digests or a prior representation of new Store writes. Schema migration does not reverse external provider side effects.
+
+### Runtime authority and limits
+
+Provision grants through protected deployment settings. `COGNITION_PROVIDER_BINDINGS` maps a provider ID to its provider, models, exact effective base URL, credential environment name, region, role and scope. An empty scope grants across scopes. Use a distinct entry for each authorized combination. A builder can select a single-model binding by provider ID. `COGNITION_MCP_BINDINGS` admits a server URL, authentication mode and credential or workload profile together. Enable MCP outbound transport and its origin separately. For MCP OAuth include the origins needed for metadata discovery, registration, browser authorization and token exchange. Revocation takes effect when the runtime loads the new deployment settings.
+
+Configure `COGNITION_RATE_LIMIT_PER_MINUTE`, `COGNITION_RATE_LIMIT_BURST` and `COGNITION_RATE_LIMIT_MAX_BUCKETS`. Native session creation and message submission, A2A send, provider probes and OAuth initiation/callback each debit one token from the same trusted-scope budget. An unscoped installation has one shared budget. Strip caller-supplied scope headers at ingress and inject verified values. A depleted budget returns a retry interval in seconds. A new scope at capacity must wait for an existing bucket to refill.
+
+Native clients can read `GET /sessions/{session_id}/runs/{run_id}/events/stream` with `Last-Event-ID` or `after_sequence`. The header takes precedence. The cursor is an exclusive durable session sequence. Select `builder` or `end_user` visibility. The read returns retained records and closes when the terminal attempt is drained. Transient token frames from the sending connection have no durable cursor. After retention removes the run the read returns 404.
+
+The process probe at `/health` reports `active_sessions: null`. Use `/ready` for storage readiness. The installed wheel provides `cognition`, `cognition-server` and `cognition-cli`. Replace the old `cognition-client` entry with `cognition-cli`. Deploy file-owned configuration through the application deployment, and restart after changing file defaults.
+
+Run `COGNITION_DATABASE_URL=... cognition config-preflight` against an existing database with the proposed deployment grants before cutover. The command uses a read-only transaction. It lists record references and incompatible fields. Exit status 1 means review is required. Register the intended binding and republish mutable definitions before resuming affected work.

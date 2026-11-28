@@ -12,6 +12,8 @@ In progress on the integration branch, based on upstream `f096674`. The [proposa
 | P1 replica coordination | 2, 4, 6 | L | Two-process OAuth, reconnect, abort, budget and invalidation acceptance on PostgreSQL |
 | P1 adapter and release cleanup | 2–7 | M | Installed wheel commands, chart, migrations and A2A TCK |
 
+The branch adds scoped relational transactions, uniqueness preflight, request recovery, bounded budgets, durable OAuth handoffs, graph state views and a read-only event tail. See the [operator cutover](docs/guides/deployment.md#runtime-hardening-branch-cutover). Qualification remains in progress. The deterministic protocol fixture returned the specified unsupported-media wire code; the pinned official TCK currently treats that case as an unexpected rejection.
+
 ## MCP transport resilience
 
 - Category: bug fix, Layer 4 Agent runtime.

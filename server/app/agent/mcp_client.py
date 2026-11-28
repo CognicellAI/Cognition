@@ -51,7 +51,7 @@ from server.app.agent.mcp_resilience import (
     is_transient_transport_failure,
 )
 from server.app.agent.mcp_transport import install_server_notification_stream_compatibility
-from server.app.capability_bindings import CapabilityDenied, McpBinding, admit_mcp
+from server.app.capability_bindings import CapabilityDeniedError, McpBinding, admit_mcp
 from server.app.settings import McpWorkloadTokenExchangeProfile, Settings
 from server.app.storage.mcp_oauth import McpOAuthStateRepository
 from server.app.storage.mcp_readiness import (
@@ -186,9 +186,9 @@ def admitted_mcp_binding(
     settings: Settings, url: str, kind: str, credential: str | None, scope: dict[str, str]
 ) -> McpBinding:
     if not settings.mcp_outbound_transport_enabled:
-        raise CapabilityDenied("MCP outbound transport disabled")
+        raise CapabilityDeniedError("MCP outbound transport disabled")
     if _origin_from_url(url) not in {_origin_from_url(item) for item in settings.mcp_allowed_origins}:
-        raise CapabilityDenied("MCP origin unavailable")
+        raise CapabilityDeniedError("MCP origin unavailable")
     return admit_mcp(settings.mcp_bindings, url, kind, credential, scope)
 
 
@@ -201,7 +201,7 @@ def mcp_request_guard(binding: McpBinding) -> Callable[[httpx.Request], Awaitabl
             return
         if binding.auth_type == "mcp_oauth" and _origin_from_url(str(request.url)) in oauth_origins:
             return
-        raise CapabilityDenied("MCP destination unavailable")
+        raise CapabilityDeniedError("MCP destination unavailable")
 
     return check
 
@@ -234,12 +234,13 @@ def mcp_config_to_connection(
     credential = getattr(config.auth, "env", None) or getattr(config.auth, "profile", None)
     try:
         binding = admitted_mcp_binding(settings, config.url, config.auth.type, credential, config.effective_scope)
-    except CapabilityDenied as exc:
+    except CapabilityDeniedError as exc:
         raise McpTransportPolicyError(config.name, "binding_unavailable") from exc
 
-    def client_factory(**kwargs: Any) -> httpx.AsyncClient:
-        return httpx.AsyncClient(**kwargs, follow_redirects=False,
-                                 event_hooks={"request": [mcp_request_guard(binding)]})
+    def client_factory(headers: dict[str, str] | None = None, timeout: httpx.Timeout | None = None,
+                       auth: httpx.Auth | None = None) -> httpx.AsyncClient:
+        return httpx.AsyncClient(headers=headers, auth=auth, timeout=timeout or httpx.Timeout(30, read=300),
+            follow_redirects=False, event_hooks={"request": [mcp_request_guard(binding)]})
 
     if isinstance(config.auth, McpNoAuthConfig):
         return {

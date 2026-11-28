@@ -20,7 +20,11 @@ metadata:
     app.kubernetes.io/part-of: cognition
 spec:
   podTemplate:
+    metadata:
+      labels:
+        cognition.io/sandbox: "true"
     spec:
+      automountServiceAccountToken: false
       containers:
       - name: sandbox
         image: cognition-sandbox:latest

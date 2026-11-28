@@ -9,7 +9,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from server.app.settings import Settings
 
 from pydantic import BaseModel
 
@@ -157,13 +160,13 @@ class PromptConfig(BaseModel):
     type: Literal["file", "inline", "mlflow"] = "file"
     value: str = "system"
 
-    def admitted(self) -> PromptConfig:
+    def admitted(self, settings: Settings | None = None) -> PromptConfig:
         """Resolve a builder-visible prompt name using deployment-owned bindings."""
         from server.app.settings import get_settings
 
         if self.type == "inline":
             return self
-        settings = get_settings()
+        settings = settings or get_settings()
         registry = (settings.registered_file_prompts if self.type == "file"
                     else settings.registered_mlflow_prompts)
         if self.value not in registry:
