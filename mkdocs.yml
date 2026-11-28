@@ -83,6 +83,11 @@ nav:
           - ADR-0004 MCP Transport Authentication: architecture/decisions/0004-mcp-transport-authentication-and-builder-authorization.md
           - ADR-0005 Durable State Placement: architecture/decisions/0005-durable-state-placement-and-backend-composition.md
       - Historical Proposals: proposals/index.md
+      - Runtime Config Trust & Egress Hardening: proposals/runtime-config-trust-and-egress-hardening.md
+      - Subagent & Sandbox Boundary Hardening: proposals/subagent-and-sandbox-boundary-hardening.md
+      - Unified Persistence & Transactional Lifecycle: proposals/unified-persistence-and-transactional-lifecycle.md
+      - Multi-Replica Coordination & Rate Limiting: proposals/multi-replica-coordination-and-rate-limiting.md
+      - Layer Boundaries & Legacy Surface Pruning: proposals/layer-boundaries-and-legacy-surface-pruning.md
   - Concepts:
       - Sessions & Messages: concepts/sessions-and-messages.md
       - Agent Runtime: concepts/agent-runtime.md
