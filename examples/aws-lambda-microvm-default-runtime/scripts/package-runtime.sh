@@ -20,4 +20,6 @@ rm -f "${ZIP_PATH}"
   zip -X -r "${ZIP_PATH}" Dockerfile server.py README.md
 )
 
+zip -j -X "${ZIP_PATH}" "${EXAMPLE_DIR}/../../server/app/execution/workspace_files.py" "${EXAMPLE_DIR}/../../server/app/execution/sandbox_process.py"
+
 echo "Wrote ${ZIP_PATH}"

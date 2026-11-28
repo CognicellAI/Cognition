@@ -123,7 +123,7 @@ class TestK8sSandboxExecute:
         assert "err" in result.output
         assert result.exit_code == 1
 
-    def test_lost_command_result_retires_sandbox(self):
+    def test_lost_command_result_retires_sandbox(self) -> None:
         sb = K8sSandbox()
         sb._sandbox = MagicMock()
         sb._sandbox.connector.send_request.side_effect = ConnectionError("sandbox unreachable")
@@ -229,7 +229,7 @@ class TestK8sSandboxTerminate:
         assert sb.runtime_metadata["teardown_status"] == "pending"
 
 class TestK8sSandboxUploadDownload:
-    def test_upload_preserves_nested_filename_and_bytes(self):
+    def test_upload_preserves_nested_filename_and_bytes(self) -> None:
         sb = K8sSandbox()
         sb._sandbox = MagicMock()
         result = sb.upload_files([("notes/file.txt", b"hello")])[0]
@@ -238,13 +238,13 @@ class TestK8sSandboxUploadDownload:
             "POST", "upload", files={"file": ("notes/file.txt", b"hello")}, timeout=60
         )
 
-    def test_upload_reports_transport_failure(self):
+    def test_upload_reports_transport_failure(self) -> None:
         sb = K8sSandbox()
         sb._sandbox = MagicMock()
         sb._sandbox.connector.send_request.side_effect = OSError()
         assert sb.upload_files([("file", b"hello")])[0].error == "invalid_path"
 
-    def test_download_preserves_bytes_and_reports_missing_files(self):
+    def test_download_preserves_bytes_and_reports_missing_files(self) -> None:
         sb = K8sSandbox()
         sb._sandbox = MagicMock()
         sb._sandbox.files.read.side_effect = [b"content", FileNotFoundError()]

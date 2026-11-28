@@ -121,11 +121,16 @@ def operate(root: str, req: dict[str, Any]) -> dict[str, Any]:
     if op in {"ls", "grep", "glob"}:
         rows = []
         total_bytes = 0
+        result_bytes = 0
         pattern = req.get("pattern") or ""
         for parent, name, relative, folder, size in entries(root, parts, op != "ls"):
             display = "/" + "/".join(relative)
             if op == "grep":
-                if folder or size > FILE_LIMIT or (req.get("glob") and not fnmatch.fnmatch(name, req["glob"])):
+                if (
+                    folder
+                    or size > FILE_LIMIT
+                    or (req.get("glob") and not fnmatch.fnmatch(name, req["glob"]))
+                ):
                     continue
                 total_bytes += size
                 if total_bytes > 32 * 1024 * 1024:
@@ -136,21 +141,41 @@ def operate(root: str, req: dict[str, Any]) -> dict[str, Any]:
                     continue
                 for index, line in enumerate(lines, 1):
                     if pattern in line:
-                        match: dict[str, Any] = {"path": display, "line": index, "text": line[:4096]}
+                        match: dict[str, Any] = {
+                            "path": display,
+                            "line": index,
+                            "text": line[:4096],
+                        }
                         window = req.get("context_lines", 0)
                         if not isinstance(window, int) or not 0 <= window <= 32:
                             raise ValueError("Invalid context lines")
                         if window:
-                            for label, region in (("context_before", range(max(1, index-window), index)),
-                                                  ("context_after", range(index+1, min(len(lines), index+window)+1))):
-                                match[label] = [{"line": n, "text": lines[n-1][:4096]} for n in region if pattern not in lines[n-1]]
+                            for label, region in (
+                                ("context_before", range(max(1, index - window), index)),
+                                (
+                                    "context_after",
+                                    range(index + 1, min(len(lines), index + window) + 1),
+                                ),
+                            ):
+                                match[label] = [
+                                    {"line": n, "text": lines[n - 1][:4096]}
+                                    for n in region
+                                    if pattern not in lines[n - 1]
+                                ]
+                        result_bytes += len(json.dumps(match, ensure_ascii=True)) + 2
+                        if result_bytes > FILE_LIMIT:
+                            raise ValueError("Search result exceeds transfer limit")
                         rows.append(match)
                         if len(rows) >= min(req.get("max_count") or 1000, 1000):
                             return {"matches": rows}
-            elif op == "ls" or PurePosixPath(display).match(pattern) or (
-                pattern.startswith("**/") and PurePosixPath(display).match(pattern[3:])
+            elif (
+                op == "ls"
+                or PurePosixPath(display).match(pattern)
+                or (pattern.startswith("**/") and PurePosixPath(display).match(pattern[3:]))
             ):
-                rows.append({"path": display + ("/" if folder else ""), "is_dir": folder, "size": size})
+                rows.append(
+                    {"path": display + ("/" if folder else ""), "is_dir": folder, "size": size}
+                )
         return {"entries" if op == "ls" else "matches": rows}
     if not parts:
         if op == "exists":
@@ -177,11 +202,18 @@ def operate(root: str, req: dict[str, Any]) -> dict[str, Any]:
             try:
                 lines = data.decode().splitlines(keepends=True)
             except UnicodeDecodeError:
-                return {"file_data": {"encoding": "base64", "content": base64.b64encode(data).decode()}}
+                return {
+                    "file_data": {"encoding": "base64", "content": base64.b64encode(data).decode()}
+                }
             offset, limit = req.get("offset", 0), req.get("limit", 2000)
             if offset < 0 or limit <= 0 or (lines and offset >= len(lines)):
                 raise ValueError("Invalid line range")
-            return {"file_data": {"encoding": "utf-8", "content": "".join(lines[offset:offset + limit])}}
+            return {
+                "file_data": {
+                    "encoding": "utf-8",
+                    "content": "".join(lines[offset : offset + limit]),
+                }
+            }
         if op == "edit":
             old, new, original = req["old"], req["new"], data.decode()
             count = original.count(old)

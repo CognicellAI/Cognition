@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Mapping
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -31,12 +32,17 @@ from pydantic import BaseModel
 
 logger = structlog.get_logger(__name__)
 
+from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
-from server.app.agent.cognition_agent import CognitionAgentParams, create_cognition_agent
+from server.app.agent.cognition_agent import (
+    CognitionAgentParams,
+    CognitionContext,
+    create_cognition_agent,
+)
 from server.app.agent.definition import AgentDefinition
 from server.app.observability import (
     HITL_DECISION_COUNT,
@@ -805,6 +811,7 @@ class DeepAgentRuntime:
             structured_response_as_artifact: Publish validated root structured
                 results directly, or yield private values to the caller's output policy.
         """
+        self._owned_resources: AsyncExitStack | None = None
         self._structured_response_as_artifact = structured_response_as_artifact
         self._agent = agent
         self._checkpointer = checkpointer
@@ -814,6 +821,11 @@ class DeepAgentRuntime:
         self._pending_steps: dict[str, asyncio.Task[Any]] = {}
         self._context = context
         self._trace_parent_span = trace_parent_span
+
+    async def aclose(self) -> None:
+        """Release the dependencies acquired by the embedded factory."""
+        if self._owned_resources is not None:
+            await self._owned_resources.aclose()
 
     def _invocation_config(self, thread_id: str) -> dict[str, Any]:
         """Build one LangGraph config with automatic GenAI metric callbacks."""
@@ -1454,6 +1466,7 @@ async def create_agent_runtime(
     config_store: ConfigStore | None = None,
     artifact_store: ArtifactStore | None = None,
     scope: dict[str, str] | None = None,
+    model: BaseChatModel | None = None,
 ) -> DeepAgentRuntime:
     """Create an AgentRuntime from an AgentDefinition.
 
@@ -1483,46 +1496,52 @@ async def create_agent_runtime(
     settings = settings or get_settings()
     workspace_path = Path(workspace_path).resolve()
 
-    # Get checkpointer from storage backend if not provided
-    if checkpointer is None:
-        storage_backend = create_storage_backend(settings)
-        checkpointer = await storage_backend.get_checkpointer()
+    from server.app.agent.capability_policy import admit_definition
+    from server.app.agent.mcp_client import McpServerConfig
+    from server.app.agent.resolver import RuntimeResolver
+    from server.app.storage.common import canonical_json_digest
+    from server.app.storage.scoped_state import SessionCheckpointer
 
-    # Resolve middleware with upstream support
-    resolved_middleware: list[Any] = []
-    for mw_spec in definition.middleware:
-        mw_instance = _resolve_middleware(mw_spec)
-        if mw_instance is not None:
-            resolved_middleware.append(mw_instance)
-
-    # Create the Deep Agent
-    result = await create_cognition_agent(
-        CognitionAgentParams(
-            config_store=config_store,
-            artifact_store=artifact_store,
-            scope=scope,
-            project_path=workspace_path,
-            system_prompt=definition.system_prompt,
-            publication_policy=definition.publication,
-            memory=definition.memory,
-            async_subagents=definition.async_subagents,
-            middleware=resolved_middleware if resolved_middleware else None,
-            checkpointer=checkpointer,
-            settings=settings,
-        )
-    )
-
-    # Create and return the runtime
-    # Per-agent recursion_limit overrides the global default (1000) when set
-    effective_recursion_limit = (
-        definition.config.recursion_limit if definition.config.recursion_limit is not None else 1000
-    )
-    return DeepAgentRuntime(
-        agent=result.agent,
-        checkpointer=checkpointer,
-        thread_id=thread_id,
-        recursion_limit=effective_recursion_limit,
-    )
+    effective_scope = dict(scope or {})
+    await admit_definition(definition, effective_scope, config_store, settings)
+    if model is None:
+        resolver = RuntimeResolver(config_store, settings)
+        resolved = await resolver.resolve_runtime_model_for_session(None, effective_scope, definition)
+        model = resolved.model
+    logical_thread = thread_id or str(uuid4())
+    owner = ("embedded-" + canonical_json_digest({"scope": effective_scope, "thread": logical_thread})
+             if effective_scope else logical_thread)
+    async with AsyncExitStack() as resources:
+        if checkpointer is None:
+            storage = create_storage_backend(settings)
+            resources.push_async_callback(storage.close)
+            await storage.initialize()
+            checkpointer = await storage.get_checkpointer()
+        saver = SessionCheckpointer(checkpointer, owner)
+        config = definition.config
+        result = await create_cognition_agent(CognitionAgentParams(
+            config_store=config_store, artifact_store=artifact_store, scope=effective_scope,
+            project_path=workspace_path, model=model, system_prompt=definition.system_prompt,
+            publication_policy=definition.publication, memory=definition.memory,
+            subagents=definition.subagents, async_subagents=definition.async_subagents,
+            middleware=[_resolve_middleware(spec) for spec in definition.middleware],
+            permissions=definition.permissions, response_format=definition.response_format,
+            interrupt_on={name: policy.model_dump(exclude_none=True) for name, policy in definition.interrupt_on.items()},
+            blocked_tools=config.blocked_tools, excluded_tools=config.excluded_tools,
+            sandbox_profile=config.sandbox_profile, sandbox_execution_role_arn=config.sandbox_execution_role_arn,
+            tool_token_limit_before_evict=config.tool_token_limit_before_evict, context_policy=config.context_policy,
+            mcp_configs=[McpServerConfig.from_agent_config(alias, server, settings, agent_name=definition.name,
+                agent_revision=1, effective_scope=effective_scope) for alias, server in definition.mcp.servers.items()],
+            checkpointer=saver, settings=settings,
+        ))
+        if terminate := getattr(result.sandbox_backend, "terminate", None):
+            resources.push_async_callback(asyncio.to_thread, terminate)
+        runtime = DeepAgentRuntime(agent=result.agent, checkpointer=saver, thread_id=owner,
+            recursion_limit=config.recursion_limit or 1000,
+            context=CognitionContext.from_scope(effective_scope, session_id=logical_thread, thread_id=owner,
+                agent_name=definition.name, sandbox_backend=result.sandbox_backend))
+        runtime._owned_resources = resources.pop_all()
+        return runtime
 
 
 # Type alias for runtime implementations

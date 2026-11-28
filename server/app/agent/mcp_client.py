@@ -196,11 +196,18 @@ def mcp_request_guard(binding: McpBinding) -> Callable[[httpx.Request], Awaitabl
     target = httpx.URL(binding.url)
     oauth_origins = {_origin_from_url(origin) for origin in binding.oauth_origins}
 
+    endpoints = {httpx.URL(value) for value in binding.oauth_endpoints}
+
     async def check(request: httpx.Request) -> None:
         if request.url == target:
             return
-        if binding.auth_type == "mcp_oauth" and _origin_from_url(str(request.url)) in oauth_origins:
-            return
+        if binding.auth_type == "mcp_oauth":
+            # Authorization URLs carry SDK-generated state and PKCE as query parameters.
+            endpoint = request.url.copy_with(query=None)
+            if endpoint in endpoints or _origin_from_url(str(request.url)) in oauth_origins:
+                if request.headers.get("Authorization", "").lower().startswith("bearer "):
+                    raise CapabilityDeniedError("Resource credential requires its bound MCP route")
+                return
         raise CapabilityDeniedError("MCP destination unavailable")
 
     return check
@@ -240,7 +247,7 @@ def mcp_config_to_connection(
     def client_factory(headers: dict[str, str] | None = None, timeout: httpx.Timeout | None = None,
                        auth: httpx.Auth | None = None) -> httpx.AsyncClient:
         return httpx.AsyncClient(headers=headers, auth=auth, timeout=timeout or httpx.Timeout(30, read=300),
-            follow_redirects=False, event_hooks={"request": [mcp_request_guard(binding)]})
+            follow_redirects=False, trust_env=False, event_hooks={"request": [mcp_request_guard(binding)]})
 
     if isinstance(config.auth, McpNoAuthConfig):
         return {

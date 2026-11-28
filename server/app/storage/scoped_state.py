@@ -50,9 +50,9 @@ class ScopedStore(BaseStore):
         raise ValueError("Unsupported scoped Store operation")
 
     def _relative(self, namespace: tuple[str, ...]) -> tuple[str, ...]:
-        if namespace[:len(self._prefix)] != self._prefix:
+        if namespace[: len(self._prefix)] != self._prefix:
             raise ValueError("Store returned a foreign namespace")
-        return namespace[len(self._prefix):]
+        return namespace[len(self._prefix) :]
 
     def _result(self, result: Any) -> Any:
         if isinstance(result, Item):
@@ -69,7 +69,9 @@ class ScopedStore(BaseStore):
         return [self._result(r) for r in self._store.batch([self._translate(op) for op in ops])]
 
     async def abatch(self, ops: Iterable[Op]) -> list[Result]:
-        return [self._result(r) for r in await self._store.abatch([self._translate(op) for op in ops])]
+        return [
+            self._result(r) for r in await self._store.abatch([self._translate(op) for op in ops])
+        ]
 
 
 class SessionCheckpointer(BaseCheckpointSaver):
@@ -93,27 +95,67 @@ class SessionCheckpointer(BaseCheckpointSaver):
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         return await self._saver.aget_tuple(self._check(config))
 
-    def list(self, config: RunnableConfig | None, *, filter: dict[str, Any] | None = None, before: RunnableConfig | None = None, limit: int | None = None) -> Iterator[CheckpointTuple]:
+    def list(
+        self,
+        config: RunnableConfig | None,
+        *,
+        filter: dict[str, Any] | None = None,
+        before: RunnableConfig | None = None,
+        limit: int | None = None,
+    ) -> Iterator[CheckpointTuple]:
         if before is not None:
             self._check(before)
         return self._saver.list(self._check(config), filter=filter, before=before, limit=limit)
 
-    async def alist(self, config: RunnableConfig | None, *, filter: dict[str, Any] | None = None, before: RunnableConfig | None = None, limit: int | None = None) -> AsyncIterator[CheckpointTuple]:
+    async def alist(
+        self,
+        config: RunnableConfig | None,
+        *,
+        filter: dict[str, Any] | None = None,
+        before: RunnableConfig | None = None,
+        limit: int | None = None,
+    ) -> AsyncIterator[CheckpointTuple]:
         if before is not None:
             self._check(before)
-        async for record in self._saver.alist(self._check(config), filter=filter, before=before, limit=limit):
+        async for record in self._saver.alist(
+            self._check(config), filter=filter, before=before, limit=limit
+        ):
             yield record
 
-    def put(self, config: RunnableConfig, checkpoint: Checkpoint, metadata: CheckpointMetadata, new_versions: ChannelVersions) -> RunnableConfig:
+    def put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
         return self._saver.put(self._check(config), checkpoint, metadata, new_versions)
 
-    async def aput(self, config: RunnableConfig, checkpoint: Checkpoint, metadata: CheckpointMetadata, new_versions: ChannelVersions) -> RunnableConfig:
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
         return await self._saver.aput(self._check(config), checkpoint, metadata, new_versions)
 
-    def put_writes(self, config: RunnableConfig, writes: Sequence[tuple[str, Any]], task_id: str, task_path: str = "") -> None:
+    def put_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
         return self._saver.put_writes(self._check(config), writes, task_id, task_path)
 
-    async def aput_writes(self, config: RunnableConfig, writes: Sequence[tuple[str, Any]], task_id: str, task_path: str = "") -> None:
+    async def aput_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
         return await self._saver.aput_writes(self._check(config), writes, task_id, task_path)
 
     def with_allowlist(self, extra_allowlist: Collection[tuple[str, ...]]) -> SessionCheckpointer:

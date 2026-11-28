@@ -9,6 +9,15 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Runtime hardening compatibility
+
+- The integration line uses wheel version `0.17.0.dev0` and chart `0.2.0-dev.0`. Select an image built from the same source revision. These versions identify local development artifacts.
+- Agent middleware names and registered or inline output schemas replace serialized Python imports. Register file and MLflow prompts through deployment settings. Protected provider, sandbox, MCP and remote delegation bindings govern saved configuration and execution, including probes. Unadmitted definitions remain available for operator inventory through `cognition config-preflight`.
+- Scoped mutations require an exact, API-owned record. Deployment file mutation and rollback endpoints have been removed. Ship infrastructure settings through the deployment. A read of inherited configuration continues to resolve a unique most-specific match.
+- Schema 011 covers scoped session and run admission, shared budgets, encrypted single-use OAuth handoffs and checkpoint ownership. Native SSE clients can reconnect to a retained run using its durable sequence. Stop writers and review the [cutover and recovery procedure](docs/guides/deployment.md#runtime-hardening-branch-cutover) before upgrading.
+- Chart installs default to one replica and a Kubernetes sandbox. Set a database Secret and install the sandbox controller, router and template. File operations require the updated sandbox runtime. The router admits only server pods and the command port admits only the router. Use the assignment digest label for correlation.
+- Use `cognition-cli` for the packaged client. The broken `cognition-client` entry point, unused graph-cache helpers and unconsumed workspace watcher have been removed. Read server liveness at `/health` and dependency readiness at `/ready`.
+
 ## [0.16.3] — 2026-10-09
 
 ### Fixed

@@ -33,11 +33,19 @@ async def test_scope_views_survive_reopen_and_confine_batches(tmp_path, adapter)
     async def views():
         store = await backend.get_store()
         saver = await backend.get_checkpointer()
-        return [(ScopedStore(store, {"owner": owner_id, "space": label}),
-                 SessionCheckpointer(saver, owner_id + label)) for label in ("first", "second")]
+        return [
+            (
+                ScopedStore(store, {"owner": owner_id, "space": label}),
+                SessionCheckpointer(saver, owner_id + label),
+            )
+            for label in ("first", "second")
+        ]
 
     ns = ("notes", "history")
-    configs = [{"configurable": {"thread_id": owner_id + label, "checkpoint_ns": ""}} for label in ("first", "second")]
+    configs = [
+        {"configurable": {"thread_id": owner_id + label, "checkpoint_ns": ""}}
+        for label in ("first", "second")
+    ]
     try:
         pairs = await views()
         for (store, saver), config, val in zip(pairs, configs, ("one", "two"), strict=True):

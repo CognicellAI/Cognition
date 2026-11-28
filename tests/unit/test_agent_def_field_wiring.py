@@ -883,10 +883,8 @@ class TestConfigMaxTokens:
     async def test_resolve_model_passes_agent_max_tokens_to_build_model(self):
         """agent_def.config.max_tokens must be forwarded to RuntimeResolver.build_model."""
         from server.app.agent.definition import AgentConfig, AgentDefinition
-        from server.app.agent.resolver import RuntimeResolver
-
+        from server.app.agent.resolver import RuntimeResolver, SelectedModelTarget
         from server.app.settings import Settings
-        from server.app.agent.resolver import SelectedModelTarget
 
         settings = Settings(provider_bindings={"test": {"scope": {}, "provider": "openai", "models": ["gpt-4o"]}})
         resolver = RuntimeResolver(config_store=None, settings=settings)
@@ -962,9 +960,10 @@ class TestConfigMaxTokens:
         settings.openai_compatible_base_url = "https://example.com/v1"
         resolver = RuntimeResolver(config_store=None, settings=settings)
 
-        with patch(
-            "server.app.agent.resolver.init_chat_model", return_value=MagicMock()
-        ) as init_model:
+        import httpx
+        with httpx.Client() as http, patch("server.app.agent.resolver.init_chat_model") as init_model:
+            init_model.return_value.root_client._client = http
+            init_model.return_value.root_async_client._client = http
             resolver.build_model(
                 provider="openai_compatible",
                 model_id="kimi-k2.5",

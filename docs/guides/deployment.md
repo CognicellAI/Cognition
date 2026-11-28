@@ -307,7 +307,7 @@ Never put API keys in YAML config files. Use:
 
 ### Deployment
 
-The Cognition container is stateless (all state in PostgreSQL). Use a standard `Deployment` with horizontal scaling:
+Start with one replica. PostgreSQL holds relational runtime state. Sandbox handles and in-flight response streams have process-local owners. Qualify the selected execution backend before scaling.
 
 ```yaml
 apiVersion: apps/v1
@@ -315,7 +315,7 @@ kind: Deployment
 metadata:
   name: cognition
 spec:
-  replicas: 3
+  replicas: 1
   template:
     spec:
       containers:
@@ -460,7 +460,7 @@ The `StorageBackend.initialize()` call at startup is idempotent — it is safe t
 
 ## Runtime hardening branch cutover
 
-The implementation branch starts from `f096674`. Treat one replica as the chart default. Explicit replica and autoscaler settings override it. Use PostgreSQL for shared runtime state. The multi-process, Kubernetes and MicroVM acceptance gates are tracked in the [roadmap](https://github.com/CognicellAI/Cognition/blob/main/ROADMAP.md).
+The implementation branch starts from `f096674`. Treat one replica as the chart default. Explicit replica and autoscaler settings override it. Use PostgreSQL for shared runtime state. The shared PostgreSQL profile covers admission, abort, event replay, OAuth and budgets. Sandbox leases and compute quotas retain process-local ownership. Configure one replica for workloads requiring continuous ownership across turns.
 
 ### Database and session recovery
 
@@ -474,7 +474,7 @@ Stop writers, drain pending OAuth callbacks, and take a restorable database back
 
 ### Runtime authority and limits
 
-Provision grants through protected deployment settings. `COGNITION_PROVIDER_BINDINGS` maps a provider ID to its provider, models, exact effective base URL, credential environment name, region, role and scope. An empty scope grants across scopes. Use a distinct entry for each authorized combination. A builder can select a single-model binding by provider ID. `COGNITION_MCP_BINDINGS` admits a server URL, authentication mode and credential or workload profile together. Enable MCP outbound transport and its origin separately. For MCP OAuth include the origins needed for metadata discovery, registration, browser authorization and token exchange. Revocation takes effect when the runtime loads the new deployment settings.
+Provision grants through protected deployment settings. `COGNITION_PROVIDER_BINDINGS` maps a provider ID to its provider, models, exact effective base URL, credential environment name, region, role and scope. An empty scope grants across scopes. Use a distinct entry for each authorized combination. A builder can select a single-model binding by provider ID. `COGNITION_MCP_BINDINGS` admits a server URL, authentication mode and credential or workload profile together. Enable MCP outbound transport and its origin separately. For MCP OAuth, list exact metadata, registration, authorization and exchange routes in `oauth_endpoints` when an origin hosts multiple services. Use `oauth_origins` only when granting every route at the origin. Keep the protected resource URL exact. Revocation takes effect when the runtime loads the new deployment settings.
 
 Configure `COGNITION_RATE_LIMIT_PER_MINUTE`, `COGNITION_RATE_LIMIT_BURST` and `COGNITION_RATE_LIMIT_MAX_BUCKETS`. Native session creation and message submission, A2A send, provider probes and OAuth initiation/callback each debit one token from the same trusted-scope budget. An unscoped installation has one shared budget. Strip caller-supplied scope headers at ingress and inject verified values. A depleted budget returns a retry interval in seconds. A new scope at capacity must wait for an existing bucket to refill.
 
@@ -483,3 +483,24 @@ Native clients can read `GET /sessions/{session_id}/runs/{run_id}/events/stream`
 The process probe at `/health` reports `active_sessions: null`. Use `/ready` for storage readiness. The installed wheel provides `cognition`, `cognition-server` and `cognition-cli`. Replace the old `cognition-client` entry with `cognition-cli`. Deploy file-owned configuration through the application deployment, and restart after changing file defaults.
 
 Run `COGNITION_DATABASE_URL=... cognition config-preflight` against an existing database with the proposed deployment grants before cutover. The command uses a read-only transaction. It lists record references and incompatible fields. Exit status 1 means review is required. Register the intended binding and republish mutable definitions before resuming affected work.
+
+
+The chart defaults to one replica, the Kubernetes sandbox backend and an externally supplied Secret named `cognition-db-credentials` with a PostgreSQL URI in key `uri`. Configure `config.providerBindings`, `config.asyncDelegateBindings`, `config.sandbox.bindings` and `config.mcp.bindings` through operator-controlled values. For local development with trusted shell execution, select `config.sandbox.backend=local` and `config.sandbox.allowUnsafeLocalExecution=true` together. Scope headers must originate from authenticated ingress.
+
+New native and A2A attempts expose `metadata.dispatch_status` on the run record. A committed `pending` attempt has accepted its input and still needs an execution claim. A `claimed` attempt may have contacted its provider. If its worker exits, inspect the original attempt by its IDs, cancel or abort it, and submit fresh work with a new idempotency key after checking external side effects. Cancellation fences a delayed dispatch. Retrying the original request recovers the existing attempt.
+
+
+### Upgrading clients, images and Helm values
+
+| Existing selection | Replacement |
+| --- | --- |
+| Serialized middleware class or response type | A supported middleware name with typed options, a bounded inline object schema, or a schema in `COGNITION_REGISTERED_RESPONSE_FORMATS` |
+| Prompt filename or MLflow reference in a builder request | A key in `COGNITION_REGISTERED_FILE_PROMPTS` or `COGNITION_REGISTERED_MLFLOW_PROMPTS`. Mount operator-owned file prompts under the server workspace's `.cognition/prompts/`. |
+| API update or rollback of deployment files | Deploy the desired files and restart. Change builder defaults through exact-scoped `/config/defaults/provider` or `/config/defaults/agent`. |
+| `config.agent.skills` or `config.skillSources` | Populate `.cognition/skills/<name>/SKILL.md` through the deployed workspace or chart `config.skills`. Remove retired selectors before rendering. |
+| Raw scope selectors on sandbox resources | Select sandbox pods with `cognition.io/sandbox=true` and correlate the claim with `cognition.io/assignment`. Reserve the router and server pod labels for the corresponding workloads. |
+| Standalone embedded runtime | Pass a trusted model object or select an admitted model. Supply owned config and artifact stores and call `await runtime.aclose()` when finished. Scoped embedded threads use a digest of scope and logical thread ID. Review ownership before moving old embedded checkpoints. |
+
+An API-key binding without a credential source supplies a nonsecret placeholder for key-based SDKs. A real credential requires its environment name in the grant. Vertex AI uses deployment ADC, `COGNITION_VERTEX_PROJECT` and the granted region. A remote async delegate requires its exact URL, graph ID and SDK credential source in `COGNITION_ASYNC_DELEGATE_BINDINGS`. Remote executor authorization belongs to that deployment. Cognition supports local middleware inheritance for synchronous children. Give remote graphs only the capabilities their own execution policy permits.
+
+The packaged default Lambda MicroVM command server and Kubernetes sandbox serve structured file operations at `/workspace/files`. Rebuild custom MicroVM images against this protocol and provision a newly admitted profile digest before cutover. Run `examples/aws-lambda-microvm-default-runtime/scripts/package-runtime.sh` to include the shared process and file helpers. The HTTP capture limit and provider-confirmed retirement apply to command deadlines. An unavailable provider can leave teardown pending. Keep the reservation and reconcile its observed state before replacement.

@@ -155,9 +155,10 @@ class TestProviderModelPlumbing:
         settings.bedrock_role_arn = None
         resolver = RuntimeResolver(config_store=None, settings=settings)
 
-        with patch(
-            "server.app.agent.resolver.init_chat_model", return_value=MagicMock()
-        ) as init_model:
+        import httpx
+        with httpx.Client() as http, patch("server.app.agent.resolver.init_chat_model") as init_model:
+            init_model.return_value.root_client._client = http
+            init_model.return_value.root_async_client._client = http
             resolver.build_model(
                 provider="openai",
                 model_id="gpt-4o",

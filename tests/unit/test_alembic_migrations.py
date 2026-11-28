@@ -528,3 +528,32 @@ async def test_v014_migration_normalizes_persisted_agent_definitions(
             )
         }
     assert rerun_rows == before_rerun
+
+
+async def test_config_preflight_reports_legacy_fields_without_modifying_history(tmp_path):
+    from server.app.settings import Settings
+    from server.app.storage.config_preflight import inspect_configuration
+
+    database = tmp_path / "preflight.db"
+    code, output = await _run_alembic(database, "upgrade", "head")
+    assert code == 0, output
+    records = [
+        ("agent", "legacy", {}, {"name": "legacy", "system_prompt": "sensitive-fixture", "middleware": ["legacy.Extension"]}),
+        ("agent", "__defaults__", {}, {"recursion_limit": 321}),
+        ("provider", "model", {"org": "one"}, {"id": "model", "provider": "mock", "model": "fixture"}),
+        ("provider", "model", {"team": "red"}, {"id": "model", "provider": "mock", "model": "fixture"}),
+    ]
+    async with aiosqlite.connect(database) as db:
+        for kind, name, scope, value in records:
+            await db.execute(
+                "INSERT INTO config_entities(entity_type,name,scope,scope_key,definition,revision,definition_digest,source)"
+                " VALUES(?,?,?,?,?,1,?,'api')",
+                (kind, name, json.dumps(scope), effective_scope_key(scope), json.dumps(value), canonical_json_digest(value)),
+            )
+        await db.commit()
+        before = await db.execute_fetchall("SELECT * FROM config_entities ORDER BY id")
+        findings = await inspect_configuration(f"sqlite:///{database}", Settings())
+        assert await db.execute_fetchall("SELECT * FROM config_entities ORDER BY id") == before
+    assert {row["field"] for row in findings} == {"middleware", "ambiguous_scope"}
+    assert [row["record"] for row in findings if row["field"] == "ambiguous_scope"] == ["model@3", "model@4"]
+    assert "sensitive-fixture" not in repr(findings)

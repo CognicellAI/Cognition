@@ -1,6 +1,7 @@
 """Keep resumable, expiring MCP OAuth handoffs in shared storage."""
 
 from alembic import op
+
 from server.app.storage.schema import mcp_handoffs
 
 revision = "010"

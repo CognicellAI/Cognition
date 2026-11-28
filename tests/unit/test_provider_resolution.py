@@ -90,7 +90,7 @@ class TestSelectModelTarget:
 
         assert target.provider == "openai"
         assert target.model_id == "gpt-4o"
-        assert target.provider_id is None
+        assert target.provider_id == "openai"
 
     @pytest.mark.asyncio
     async def test_provider_id_takes_priority(self) -> None:
@@ -299,7 +299,11 @@ class TestBuildModel:
         resolver._settings.openai_api_key = MagicMock()
         resolver._settings.openai_api_key.get_secret_value.return_value = "sk-openai"
 
-        with patch("server.app.agent.resolver.init_chat_model") as mock_init:
+        import httpx
+
+        with patch("server.app.agent.resolver.init_chat_model") as mock_init, httpx.Client() as http:
+            mock_init.return_value.root_client._client = http
+            mock_init.return_value.root_async_client._client = http
             resolver.build_model("openai", "gpt-4o")
             assert mock_init.call_args[0][0] == "gpt-4o"
             assert mock_init.call_args.kwargs["model_provider"] == "openai"
@@ -322,3 +326,32 @@ class TestBuildModel:
 
         with pytest.raises(LLMProviderConfigError, match="Unknown provider"):
             resolver.build_model("mystic_cloud", "some-model")
+
+
+@pytest.mark.parametrize("kind", ["openai", "anthropic"])
+def test_sdk_clients_use_only_bound_key_and_disable_redirects(kind, monkeypatch):
+    from server.app.agent.resolver import SelectedModelTarget
+    from server.app.settings import Settings
+
+    resolver = RuntimeResolver(None, Settings())
+    target = SelectedModelTarget(kind, "fixture")
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient-fixture")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient-fixture")
+    model = resolver.build_model(kind, target.model_id, api_key=resolver.bound_api_key(target))
+    clients = (model.root_client, model.root_async_client) if kind == "openai" else (model._client, model._async_client)
+    for client in clients:
+        assert client.api_key == "cognition-no-credential"
+        assert client._client.follow_redirects is False
+
+
+def test_vertex_binds_deployment_project_region_and_adc(monkeypatch):
+    from google.auth.credentials import AnonymousCredentials
+
+    from server.app.settings import Settings
+
+    resolver = RuntimeResolver(None, Settings(vertex_project="fixture-project"))
+    with patch("google.auth.default", return_value=(AnonymousCredentials(), "ignored")):
+        model = resolver.build_model("google_vertexai", "gemini-fixture", region="us-central1")
+    api = model.client._api_client
+    assert api.project == "fixture-project" and api.location == "us-central1"
+    assert api._http_options.base_url == "https://us-central1-aiplatform.googleapis.com"

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
-
 import asyncio
 import base64
+import json
 import logging
 from types import SimpleNamespace
 from urllib.parse import parse_qs

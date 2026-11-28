@@ -349,8 +349,6 @@ async def test_provider(
          "message": "Provider 'openai_compatible' configuration error: The api_key client
                      option must be set ...", "response_preview": null}
     """
-    import os
-
     from langchain_core.messages import HumanMessage
 
     from server.app.exceptions import LLMProviderConfigError
@@ -367,7 +365,7 @@ async def test_provider(
         raise HTTPException(status_code=403, detail="Provider binding unavailable") from exc
 
     # 2. Resolve API key from environment
-    api_key = os.environ.get(provider_config.api_key_env) if provider_config.api_key_env else None
+    api_key = runtime_resolver.bound_api_key(target)
 
     # 3. Build the model — surfaces credential / config errors immediately
     try:

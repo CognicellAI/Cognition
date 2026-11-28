@@ -246,13 +246,15 @@ class DockerExecutionBackend:
 
     def terminate(self) -> None:
         """Stop and remove the per-session container deterministically."""
-        if self._container is None:
-            return
-        container = self._container
-        self._container = None
-        try:
-            container.remove(force=True)
-        except Exception:
-            # Surface teardown failures to the lifecycle manager.
-            self._container = container
-            raise
+        with self._container_lock:
+            self._retired = True
+            if self._container is None:
+                return
+            # Keep the handle and prevent replacement until the daemon confirms removal.
+            from docker.errors import NotFound  # type: ignore[import-not-found]
+
+            try:
+                self._container.remove(force=True)
+            except NotFound:
+                pass
+            self._container = None

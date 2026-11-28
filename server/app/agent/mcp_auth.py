@@ -134,7 +134,7 @@ class WorkloadTokenExchangeAuth(httpx.Auth):
         self._identity = identity
         self._client_secret = client_secret
         self._client_factory = client_factory or (
-            lambda: httpx.AsyncClient(timeout=profile.timeout_seconds)
+            lambda: httpx.AsyncClient(timeout=profile.timeout_seconds, trust_env=False, follow_redirects=False)
         )
         self._cached_token: SecretStr | None = None
         self._cached_until = 0.0

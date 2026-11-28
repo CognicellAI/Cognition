@@ -176,8 +176,8 @@ async def test_runtime_manifest_pins_provider_selection_for_active_run(
 ) -> None:
     scope = {"tenant": "provider-pin"}
     from server.app.capability_bindings import ProviderBinding
-    from server.app.settings import get_settings
     from server.app.exceptions import LLMProviderConfigError
+    from server.app.settings import get_settings
 
     def grants(version):
         return {"primary-provider": ProviderBinding(scope=scope, provider="openai_compatible",
@@ -249,7 +249,7 @@ async def test_runtime_manifest_pins_provider_selection_for_active_run(
     )
 
     monkeypatch.setenv("PINNED_PROVIDER_API_KEY", "resolved-key")
-    settings = Settings(provider_bindings=grants("first"))
+    settings = Settings.model_validate({"provider_bindings": grants("first")})
     settings.workspace_root = tmp_path
     resolver = RuntimeResolver(config_store, settings)
     build_calls: list[dict[str, object]] = []

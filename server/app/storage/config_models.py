@@ -151,8 +151,8 @@ class ProviderConfig(BaseModel):
         if self.provider == "bedrock":
             if not self.region:
                 raise ValueError("bedrock providers require region")
-        elif self.region is not None:
-            raise ValueError("region is only valid for bedrock providers")
+        elif self.region is not None and self.provider != "google_vertexai":
+            raise ValueError("region is only valid for bedrock or Vertex AI providers")
 
         if self.role_arn is not None and self.provider != "bedrock":
             raise ValueError("role_arn is only valid for bedrock providers")

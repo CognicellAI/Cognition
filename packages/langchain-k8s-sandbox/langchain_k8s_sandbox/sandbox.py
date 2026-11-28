@@ -8,12 +8,10 @@ command execution.
 Design decisions:
 - Lazy initialization: Sandbox CR is created on first ``execute()``, not in ``__init__``.
   This avoids paying for sandboxes in sessions that never execute code.
-- Labels: Generic dict passed through to the Sandbox CR. Callers (Cognition) populate
-  these with user/org/project/session IDs for multi-tenant scoping.
+- Labels: Operators can correlate resources by opaque assignment ID.
 - TTL: Applied via the Sandbox CR's ``spec.shutdownTime`` field after creation,
   since the SDK's ``create_sandbox()`` does not expose a TTL parameter.
-- File operations: Inherited from ``BaseSandbox`` — all file ops pipe shell commands
-  through ``execute()``. Native SDK file transfer is a future optimization.
+- File operations: The sandbox HTTP runtime confines structured access and bounds transfers.
 - Sync only (v1): ``aexecute()`` is provided by ``SandboxBackendProtocol`` via
   ``asyncio.to_thread()`` wrapping this sync ``execute()``.
 """
@@ -242,9 +240,12 @@ class K8sSandbox(BaseSandbox):
 
     def _files(self, op: str, path: str | None, **params: Any) -> dict:
         sandbox = self._ensure_sandbox()
-        return sandbox.connector.send_request(
+        result = sandbox.connector.send_request(
             "POST", "workspace/files", json={"op": op, "path": path, **params}, timeout=60
         ).json()
+        if not isinstance(result, dict):
+            raise ValueError("Invalid workspace response")
+        return result
 
     def ls(self, path: str) -> LsResult:
         return LsResult(**self._files("ls", path))

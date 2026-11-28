@@ -75,6 +75,7 @@ async def begin_mcp_oauth_authorization(
 @router.post("/callback", response_model=McpOAuthAuthorizationResponse, dependencies=[Depends(debit_runtime_request)])
 async def complete_mcp_oauth_authorization(
     request: Request,
+    config_store: ConfigStore = Depends(get_config_store),  # noqa: B008
     scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
     coordinator: McpOAuthFlowCoordinator = Depends(  # noqa: B008
         get_mcp_oauth_flow_coordinator
@@ -101,6 +102,7 @@ async def complete_mcp_oauth_authorization(
             code=code,
             state=state,
             effective_scope=scope.get_all(),
+            config_store=config_store,
         )
     except McpOAuthFlowError as exc:
         raise HTTPException(status_code=400, detail=exc.category) from exc

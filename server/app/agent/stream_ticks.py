@@ -8,7 +8,9 @@ from typing import Any
 STREAM_TICK = object()
 
 
-async def with_stream_ticks(source: AsyncIterator[Any], interval: float) -> AsyncGenerator[Any, None]:
+async def with_stream_ticks(
+    source: AsyncIterator[Any], interval: float
+) -> AsyncGenerator[Any, None]:
     # Use a single context across next/close calls. Runtime spans may cross yields.
     context = copy_context()
     loop = asyncio.get_running_loop()

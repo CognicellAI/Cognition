@@ -4,7 +4,7 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
 
-from server.app.agent.capability_policy import admit_delegates
+from server.app.agent.capability_policy import admit_agent_defaults, admit_provider_defaults
 from server.app.api.dependencies import (
     get_config_store,
     get_model_catalog_dep,
@@ -22,7 +22,6 @@ from server.app.api.scoping import SessionScope
 from server.app.capability_bindings import CapabilityDeniedError
 from server.app.config_loader import load_config
 from server.app.llm.model_catalog import ModelCatalog
-from server.app.models import PromptConfig
 from server.app.settings import Settings, get_settings
 from server.app.storage.config_models import GlobalAgentDefaults
 from server.app.storage.config_store import ConfigStore
@@ -131,7 +130,9 @@ async def patch_provider_defaults(
     current = await config_store.get_global_provider_defaults(scope.get_all())
     merged = current.model_copy(update=updates.model_dump(exclude_none=True))
     try:
-        PromptConfig(type=merged.system_prompt_type, value=merged.system_prompt_value).admitted()
+        admit_provider_defaults(merged, scope.get_all(), get_settings())
+    except CapabilityDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Provider binding unavailable") from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="Unknown registered prompt") from exc
     await config_store.set_global_provider_defaults(merged, scope.get_all())
@@ -163,8 +164,8 @@ async def patch_agent_defaults(
         }
     )
     try:
-        admit_delegates(merged.async_subagents, scope.get_all(), get_settings())
+        await admit_agent_defaults(merged, scope.get_all(), config_store, get_settings())
     except CapabilityDeniedError as exc:
-        raise HTTPException(status_code=403, detail="Delegate binding unavailable") from exc
+        raise HTTPException(status_code=403, detail="Agent capability binding unavailable") from exc
     await config_store.set_global_agent_defaults(merged, scope.get_all())
     return _agent_defaults_response(merged)

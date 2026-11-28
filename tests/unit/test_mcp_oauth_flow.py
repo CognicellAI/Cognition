@@ -76,9 +76,18 @@ async def test_scoped_single_use_handoff_after_restart(repositories, lose_exchan
 
     a, b = [McpOAuthFlowCoordinator(settings=settings, repository=r, transport=httpx.MockTransport(answer)) for r in repositories]
     scope = {"tenant": uuid4().hex}
-    begin = dict(agent_name="support", server_alias="git", server_url=RESOURCE, effective_scope=scope)
+    begin = {"agent_name": "support", "server_alias": "git", "server_url": RESOURCE, "effective_scope": scope}
     handoff = await a.begin(**begin)
     assert handoff.status == "authorization_required"
+    assert not exchanges
+    from unittest.mock import AsyncMock
+    revoked = await a.begin(**(begin | {"agent_name": "removed-agent"}))
+    revoked_state = parse_qs(urlsplit(revoked.authorization_url).query)["state"][0]
+    store = AsyncMock()
+    store.get_agent_definition.return_value = None
+    with pytest.raises(McpOAuthFlowError, match="binding_changed"):
+        await b.complete(code="unused", state=revoked_state, effective_scope=scope, config_store=store)
+    assert (await b.get(flow_id=revoked.flow_id, effective_scope=scope)).status == "failed"
     assert not exchanges
     params = parse_qs(urlsplit(handoff.authorization_url).query)
     state = params["state"][0]

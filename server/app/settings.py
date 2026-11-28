@@ -398,6 +398,7 @@ class Settings(BaseSettings):
         alias="COGNITION_MCP_OUTBOUND_TRANSPORT_ENABLED",
         description="Explicitly permit remote MCP transport for Agent-owned MCP servers.",
     )
+    vertex_project: str | None = Field(default=None, alias="COGNITION_VERTEX_PROJECT")
     provider_bindings: dict[str, ProviderBinding] = Field(default_factory=dict, alias="COGNITION_PROVIDER_BINDINGS")
     mcp_bindings: list[McpBinding] = Field(default_factory=list, alias="COGNITION_MCP_BINDINGS")
     sandbox_bindings: list[SandboxBinding] = Field(default_factory=list, alias="COGNITION_SANDBOX_BINDINGS")

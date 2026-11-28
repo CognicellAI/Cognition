@@ -521,8 +521,11 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
             from server.app.models import PromptConfig
 
             try:
-                prompt = PromptConfig(type=prompt_type, value=prompt_value).admitted().get_prompt_text()
-            except (FileNotFoundError, RuntimeError):
+                admitted = PromptConfig(type=prompt_type, value=prompt_value).admitted(settings)
+                prompt = admitted.get_prompt_text(str(settings.workspace_path / ".cognition" / "prompts"))
+            except FileNotFoundError:
+                if prompt_type != "file" or prompt_value != "system" or admitted.value != "system.md":
+                    raise ValueError("Registered prompt unavailable") from None
                 prompt = SYSTEM_PROMPT
         else:
             prompt = SYSTEM_PROMPT

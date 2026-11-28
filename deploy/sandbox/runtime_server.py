@@ -1,21 +1,24 @@
 """Workspace-scoped HTTP command and file service for the sandbox image."""
 
-import asyncio
 import contextlib
+import importlib
 import os
 import secrets
-import signal
 import stat
+from collections.abc import Iterator
 from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-if __package__:
-    from server.app.execution import workspace_files
+if TYPE_CHECKING or __package__:
+    from server.app.execution import sandbox_process, workspace_files
 else:
-    import workspace_files  # standalone sandbox image
+    sandbox_process = importlib.import_module("sandbox_process")
+    workspace_files = importlib.import_module("workspace_files")
 
 WORKSPACE = os.environ.get("COGNITION_WORKSPACE_ROOT", "/workspace")
 FILE_LIMIT = 8 * 1024 * 1024
@@ -25,15 +28,21 @@ app = FastAPI()
 
 
 class BodyLimit:
-    def __init__(self, app):
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
             return await self.app(scope, receive, send)
-        remaining = workspace_files.WIRE_LIMIT if scope["path"] == "/workspace/files" else FILE_LIMIT + 65536 if scope["path"] == "/upload" else 262144
+        remaining = (
+            workspace_files.WIRE_LIMIT
+            if scope["path"] == "/workspace/files"
+            else FILE_LIMIT + 65536
+            if scope["path"] == "/upload"
+            else 262144
+        )
 
-        async def bounded_receive():
+        async def bounded_receive() -> Message:
             nonlocal remaining
             message = await receive()
             remaining -= len(message.get("body", b""))
@@ -53,42 +62,18 @@ class ExecuteRequest(BaseModel):
 
 
 @app.get("/")
-async def health_check():
+async def health_check() -> dict[str, str]:
     return {"status": "ok", "workspace": WORKSPACE}
 
 
-async def capture(stream):
-    data = bytearray()
-    truncated = False
-    while chunk := await stream.read(32768):
-        available = OUTPUT_LIMIT - len(data)
-        data.extend(chunk[:available])
-        truncated |= len(chunk) > available
-    return data.decode("utf-8", errors="replace"), truncated
-
-
 @app.post("/execute")
-async def execute_command(request: ExecuteRequest):
-    proc = await asyncio.create_subprocess_exec(
-        "sh", "-c", request.command, cwd=WORKSPACE, start_new_session=True,
-        env={"HOME": "/home/sandbox", "PATH": os.defpath, "COGNITION_WORKSPACE_ROOT": WORKSPACE},
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+async def execute_command(request: ExecuteRequest) -> dict[str, Any]:
+    return await sandbox_process.run_command(
+        ["sh", "-c", request.command], WORKSPACE, request.timeout, OUTPUT_LIMIT
     )
-    try:
-        async with asyncio.timeout(request.timeout):
-            (stdout, out_cut), (stderr, err_cut), code = await asyncio.gather(
-                capture(proc.stdout), capture(proc.stderr), proc.wait()
-            )
-            return {"stdout": stdout, "stderr": stderr, "exit_code": code, "truncated": out_cut or err_cut}
-    except TimeoutError:
-        return {"stdout": "", "stderr": "Command deadline exceeded", "exit_code": 124, "timed_out": True}
-    finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        await proc.wait()
 
 
-def parts(path):
+def parts(path: str) -> tuple[str, ...]:
     value = PurePosixPath(path)
     if value.is_absolute():
         try:
@@ -101,7 +86,7 @@ def parts(path):
 
 
 @contextlib.contextmanager
-def directory(components, create=False):
+def directory(components: tuple[str, ...], create: bool = False) -> Iterator[int]:
     fd = os.open(WORKSPACE, DIRECTORY)
     try:
         for component in components:
@@ -117,18 +102,20 @@ def directory(components, create=False):
 
 
 @app.exception_handler(OSError)
-async def unavailable(request, exc):
+async def unavailable(request: Request, exc: OSError) -> JSONResponse:
     return JSONResponse(status_code=404, content={"detail": "Workspace entry unavailable"})
 
 
 @app.post("/upload")
-async def upload_file(file: UploadFile = File(...)):
+async def upload_file(file: UploadFile = File(...)) -> dict[str, str]:
     path = parts(file.filename or "")
     if not path:
         raise HTTPException(400, "Filename required")
     with directory(path[:-1], create=True) as parent:
         tmp = ".upload-" + secrets.token_hex(16)
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600, dir_fd=parent)
+        fd = os.open(
+            tmp, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600, dir_fd=parent
+        )
         try:
             with os.fdopen(fd, "wb") as out:
                 while chunk := await file.read(65536):
@@ -143,7 +130,7 @@ async def upload_file(file: UploadFile = File(...)):
 
 
 @app.get("/download/{encoded_path:path}")
-def download_file(encoded_path: str):
+def download_file(encoded_path: str) -> Response:
     path = parts(encoded_path)
     if not path:
         raise HTTPException(400, "Filename required")
@@ -165,22 +152,28 @@ def download_file(encoded_path: str):
 
 
 @app.get("/list/{encoded_path:path}")
-def list_files(encoded_path: str):
+def list_files(encoded_path: str) -> list[dict[str, Any]]:
     with directory(parts(encoded_path)) as parent, os.scandir(parent) as entries:
-        rows = []
+        rows: list[dict[str, Any]] = []
         for entry in entries:
             if entry.name == ".cognition" or entry.is_symlink():
                 continue
             if len(rows) >= 4096:
                 raise HTTPException(413, "Directory too large")
             info = entry.stat(follow_symlinks=False)
-            rows.append({"name": entry.name, "size": info.st_size, "mod_time": info.st_mtime,
-                         "type": "directory" if stat.S_ISDIR(info.st_mode) else "file"})
+            rows.append(
+                {
+                    "name": entry.name,
+                    "size": info.st_size,
+                    "mod_time": info.st_mtime,
+                    "type": "directory" if stat.S_ISDIR(info.st_mode) else "file",
+                }
+            )
     return rows
 
 
 @app.get("/exists/{encoded_path:path}")
-def exists(encoded_path: str):
+def exists(encoded_path: str) -> dict[str, Any]:
     path = parts(encoded_path)
     try:
         with directory(path[:-1]) as parent:
@@ -190,8 +183,9 @@ def exists(encoded_path: str):
         found = False
     return {"path": encoded_path, "exists": found}
 
+
 @app.post("/workspace/files")
-def workspace_operation(request: dict):
+def workspace_operation(request: dict[str, Any]) -> dict[str, Any]:
     try:
         return workspace_files.operate(WORKSPACE, request)
     except FileNotFoundError:
