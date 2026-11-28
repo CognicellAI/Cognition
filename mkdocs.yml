@@ -82,6 +82,7 @@ nav:
           - ADR-0003 Agent-Owned Capability Revisions: architecture/decisions/0003-agent-owned-capability-revisions.md
           - ADR-0004 MCP Transport Authentication: architecture/decisions/0004-mcp-transport-authentication-and-builder-authorization.md
           - ADR-0005 Durable State Placement: architecture/decisions/0005-durable-state-placement-and-backend-composition.md
+          - ADR-0006 Runtime Admission: architecture/decisions/0006-runtime-admission-and-execution-ownership.md
       - Historical Proposals: proposals/index.md
       - Runtime Config Trust & Egress Hardening: proposals/runtime-config-trust-and-egress-hardening.md
       - Subagent & Sandbox Boundary Hardening: proposals/subagent-and-sandbox-boundary-hardening.md

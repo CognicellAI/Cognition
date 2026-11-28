@@ -20,7 +20,6 @@ C4Component
         Component(streaming, "DeepAgentStreamingService", "Runtime orchestration", "Resolves an Agent and streams one execution")
         Component(resolver, "RuntimeResolver", "Configuration adapter", "Builds definitions, tools, and provider/model instances")
         Component(factory, "create_cognition_agent", "Deep Agents factory", "Composes model, prompt, tools, skills, middleware, subagents, memory, Store, and sandbox")
-        Component(cache, "RuntimeContext cache", "In-process graph cache", "Reuses compiled Deep Agents graphs")
         Component(deep_runtime, "DeepAgentRuntime", "LangGraph stream adapter", "Invokes the graph and normalizes messages, updates, and custom chunks")
         Component(context, "CognitionContext", "Trusted invocation context", "Carries effective scope and correlation into runtime and middleware")
         Component(projection, "RuntimeProjectionService", "Durable lifecycle projector", "Keeps run, task, session, and event state coherent")
@@ -39,7 +38,6 @@ C4Component
     Rel(streaming, resolver, "Resolves scoped Agent and model inputs")
     Rel(resolver, config_store, "Reads scoped definitions")
     Rel(streaming, factory, "Builds or obtains graph")
-    Rel(factory, cache, "Looks up and stores compiled graph")
     Rel(factory, context, "Builds invocation context")
     Rel(factory, sandbox, "Selects and injects")
     Rel(factory, mcp, "Loads configured tools")
@@ -82,12 +80,7 @@ Depending on the definition and deployment it supplies:
 - LangGraph checkpointer and cross-thread Store
 - `CognitionContext` as the runtime context schema
 
-The resulting graph is cached with a bounded LRU/TTL cache keyed by a frozen
-`RuntimeContext`. The key includes the effective-scope fingerprint, Agent
-revision, manifest digest, sandbox backend identity, model identity, and
-relevant runtime settings. The cached graph does not own a sandbox handle; each
-run supplies the current sandbox dynamically so cache reuse cannot retain a
-previous session's backend.
+A compiled graph captures its execution backend. Construct the graph for the current run with the admitted sandbox and scoped graph state.
 
 ## Invocation and normalized events
 
@@ -182,7 +175,7 @@ before releasing provider access. See [ADR-0004](decisions/0004-mcp-transport-au
 | --- | --- |
 | Agent definition schema | `server/app/agent/definition.py` |
 | Runtime resolution | `server/app/agent/resolver.py` |
-| Graph composition and cache | `server/app/agent/cognition_agent.py` |
+| Graph composition | `server/app/agent/cognition_agent.py` |
 | Stream normalization | `server/app/agent/runtime.py` — `DeepAgentRuntime` |
 | Session runtime lifecycle | `server/app/llm/deep_agent_service.py` |
 | Durable task application service | `server/app/agent/task_runtime.py` |

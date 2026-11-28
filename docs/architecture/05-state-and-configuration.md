@@ -179,8 +179,7 @@ PostgreSQL writes add a `config_changes` row and issue `NOTIFY`. The listener
 queries unprocessed rows and invokes subscribers. An in-process dispatcher is
 constructed for SQLite and memory, but current registry write paths do not emit
 through it. At startup the only registered subscriber is
-`DefaultConfigStore.on_config_change`; compiled graph cache invalidation is not
-separately subscribed in the composition root.
+`DefaultConfigStore.on_config_change`; fresh admissions read the authoritative registry. Graphs are assembled with their run-owned sandbox.
 
 ## Scope semantics in the current code
 
