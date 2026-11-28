@@ -557,3 +557,16 @@ async def test_config_preflight_reports_legacy_fields_without_modifying_history(
     assert {row["field"] for row in findings} == {"middleware", "ambiguous_scope"}
     assert [row["record"] for row in findings if row["field"] == "ambiguous_scope"] == ["model@3", "model@4"]
     assert "sensitive-fixture" not in repr(findings)
+
+
+def test_preflight_database_failure_preserves_driver_credentials():
+    from typer.testing import CliRunner
+
+    from server.app.cli import app
+
+    result = CliRunner().invoke(
+        app, ["config-preflight", "--database-url", "unknown://user:secret-fixture@db/runtime"]
+    )
+    assert result.exit_code == 2
+    assert "Could not inspect configuration" in result.output
+    assert "secret-fixture" not in result.output

@@ -700,9 +700,15 @@ def config_preflight(database_url: str = typer.Option(..., envvar="COGNITION_DAT
     """Check stored definitions, scoped defaults, sessions and pinned manifests against deployment grants."""
     import asyncio
 
+    from sqlalchemy.exc import SQLAlchemyError
+
     from server.app.storage.config_preflight import inspect_configuration
 
-    findings = asyncio.run(inspect_configuration(database_url, get_settings()))
+    try:
+        findings = asyncio.run(inspect_configuration(database_url, get_settings()))
+    except (SQLAlchemyError, OSError, ValueError, ImportError):
+        typer.echo("Could not inspect configuration. Check database access, schema, deployment settings and installed database driver.", err=True)
+        raise typer.Exit(code=2) from None
     console.print_json(data={"incompatible": findings})
     if findings:
         raise typer.Exit(code=1)

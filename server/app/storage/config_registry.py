@@ -8,7 +8,7 @@ Design:
 - Protocol (`ConfigRegistry`) defines the async CRUD interface.
 - `SqliteConfigRegistry` implements it using aiosqlite directly (no ORM overhead
   needed for the simple upsert/read patterns here).
-- `PostgresConfigRegistry` implements it using asyncpg.
+- `PostgresConfigRegistry` implements it using a psycopg connection pool.
 - Scope resolution is built into every read: given a scope dict, we walk from
   most-specific to least-specific and return the first matching row. SQL ORDER
   BY scope_depth DESC LIMIT 1.
@@ -31,13 +31,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import aiosqlite
-import psycopg
-from psycopg.rows import dict_row
-from psycopg.types.json import Json
-from psycopg_pool import AsyncConnectionPool
 
 from server.app.agent.definition import AgentDefinition
 from server.app.storage.common import (
@@ -55,6 +51,11 @@ from server.app.storage.config_models import (
     SandboxProfile,
     ToolRegistration,
 )
+
+if TYPE_CHECKING:
+    import psycopg
+    from psycopg.types.json import Jsonb
+    from psycopg_pool import AsyncConnectionPool
 
 logger = logging.getLogger(__name__)
 
@@ -1011,6 +1012,9 @@ class PostgresConfigRegistry:
         self._pool_lock = asyncio.Lock()
 
     async def _get_pool(self) -> AsyncConnectionPool[psycopg.AsyncConnection[dict[str, Any]]]:
+        from psycopg.rows import dict_row
+        from psycopg_pool import AsyncConnectionPool
+
         if self._pool is None:
             async with self._pool_lock:
                 if self._pool is None:
@@ -1033,16 +1037,10 @@ class PostgresConfigRegistry:
             self._pool = None
 
     @staticmethod
-    def _serialize_scope(scope: dict[str, str]) -> Json:
-        return Json(scope)
+    def _jsonb_param(value: dict[str, Any]) -> Jsonb:
+        from psycopg.types.json import Jsonb
 
-    @staticmethod
-    def _serialize_definition(definition: dict[str, Any]) -> Json:
-        return Json(definition)
-
-    @staticmethod
-    def _jsonb_param(value: Json) -> psycopg.types.json.Jsonb:
-        return psycopg.types.json.Jsonb(value.obj)
+        return Jsonb(value)
 
     @staticmethod
     async def _fetch_all(
@@ -1078,8 +1076,8 @@ class PostgresConfigRegistry:
         now = datetime.now(UTC)
         scope_key = effective_scope_key(scope)
         digest = canonical_json_digest(definition)
-        scope_param = self._jsonb_param(self._serialize_scope(scope))
-        definition_param = self._jsonb_param(self._serialize_definition(definition))
+        scope_param = self._jsonb_param(scope)
+        definition_param = self._jsonb_param(definition)
         async with pool.connection() as conn:
             if expected_revision is not None:
                 row = await self._fetch_one(
@@ -1177,7 +1175,7 @@ class PostgresConfigRegistry:
                     entity_type,
                     name,
                     effective_scope_key(exact_scope),
-                    self._jsonb_param(self._serialize_scope(exact_scope)),
+                    self._jsonb_param(exact_scope),
                 ),
             )
             deleted = result.rowcount is not None and result.rowcount > 0
@@ -1257,7 +1255,7 @@ class PostgresConfigRegistry:
             (
                 entity_type,
                 name,
-                self._jsonb_param(self._serialize_scope(scope)),
+                self._jsonb_param(scope),
                 effective_scope_key(scope),
                 operation,
                 now,
@@ -1347,7 +1345,7 @@ class PostgresConfigRegistry:
                 (
                     name,
                     scope_key,
-                    self._jsonb_param(self._serialize_scope(exact_scope)),
+                    self._jsonb_param(exact_scope),
                 ),
             )
         if row is None:
@@ -1391,7 +1389,7 @@ class PostgresConfigRegistry:
             """
             params: list[Any] = [
                 effective_scope_key(exact_scope),
-                self._jsonb_param(self._serialize_scope(exact_scope)),
+                self._jsonb_param(exact_scope),
             ]
             if limit is not None:
                 query += " LIMIT %s OFFSET %s"
@@ -1418,7 +1416,7 @@ class PostgresConfigRegistry:
             params: list[Any] = [
                 name,
                 effective_scope_key(exact_scope),
-                self._jsonb_param(self._serialize_scope(exact_scope)),
+                self._jsonb_param(exact_scope),
             ]
             revision_clause = ""
             if expected_revision is not None:
@@ -1541,9 +1539,9 @@ class PostgresConfigRegistry:
                 (
                     entity_type,
                     name,
-                    self._jsonb_param(self._serialize_scope(scope)),
+                    self._jsonb_param(scope),
                     scope_key,
-                    self._jsonb_param(self._serialize_definition(definition)),
+                    self._jsonb_param(definition),
                     digest,
                     source,
                     now,
