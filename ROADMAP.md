@@ -1,5 +1,12 @@
 # Cognition Roadmap
 
+## Public discovery extensions
+
+Layer 6 feature, small effort. Builders can declare optional data-only extensions
+using the existing per-agent A2A configuration. Acceptance covers independent
+card rendering, reserved URI handling, and unchanged legacy definition digests.
+Depends on the existing A2A 1.0 AgentExtension type.
+
 ## Runtime dependency refresh
 
 Cognition's Python 3.11+ workspace now resolves Deep Agents 0.7.43, LangChain 1.5.2 and LangGraph 1.2.24. The upgraded OpenAI and Anthropic providers use HTTPX2. The model resolver enforces the existing redirect policy on both synchronous and asynchronous clients.
