@@ -36,6 +36,34 @@ def setup_registry(tmp_path_factory):
     yield
 
 
+@pytest.fixture(autouse=True)
+def admitted_profiles(monkeypatch):
+    from server.app.capability_bindings import SandboxBinding
+    from server.app.settings import get_settings
+    from server.app.storage.common import canonical_json_digest
+    from server.app.storage.config_models import SandboxProfile
+
+    variants = [
+        ("lambda-default", {"logging": {"disabled": {}}, "quota": {"max_concurrent_sessions": 2,
+            "max_session_starts_per_minute": 10}, "run_hook_payload": '{"mode":"test"}', "maximum_duration_seconds": 900}),
+        ("vpc-valid", {"egress_mode": "vpc", "egress_network_connector_arns": [
+            "arn:aws:lambda:us-east-1:123456789012:network-connector/private-egress"]}),
+        ("cw-valid", {"logging": {"cloud_watch": {"log_group": "/aws/lambda-microvms/cognition",
+            "log_stream": "agent-session"}}}),
+        ("initialize", {"runtime_initialization_required": True}),
+        ("initialize", {"runtime_initialization_required": True, "port": 8081}),
+        ("initialize", {"runtime_initialization_required": False, "port": 8081}),
+    ]
+    variants.extend((name, {}) for name in ("list-me", "vpc-invalid", "vpc-valid", "cw-valid", "delete-me"))
+    bindings = []
+    for name, override in variants:
+        profile = SandboxProfile.model_validate({**_profile_payload(name), **override})
+        bindings.append(SandboxBinding(scope={}, profile_name=name,
+            profile_digest=canonical_json_digest(profile.model_dump(mode="json", exclude={"scope", "source"})),
+            execution_role_arn=profile.default_execution_role_arn))
+    monkeypatch.setattr(get_settings(), "sandbox_bindings", bindings)
+
+
 class TestSandboxProfilesCrud:
     def test_create_and_get_profile(self):
         payload = _profile_payload()
@@ -177,3 +205,9 @@ def test_runtime_initialization_switch_round_trips_and_preserves_omission():
     response = client.patch("/sandbox/profiles/initialize", json={"runtime_initialization_required": False})
     assert response.status_code == 200
     assert client.get("/sandbox/profiles/initialize").json()["runtime_initialization_required"] is False
+
+
+def test_unregistered_profile_is_denied_before_mutation():
+    response = client.post("/sandbox/profiles", json=_profile_payload("unregistered"))
+    assert response.status_code == 403
+    assert client.get("/sandbox/profiles/unregistered").status_code == 404

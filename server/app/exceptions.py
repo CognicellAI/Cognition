@@ -242,7 +242,8 @@ class ValidationError(CognitionError):
 class RateLimitError(CognitionError):
     """Rate limit exceeded."""
 
-    def __init__(self, resource: str, limit: int, window: int):
+    def __init__(self, resource: str, limit: int, window: int, retry_after: int = 1):
+        self.retry_after = retry_after
         super().__init__(
             message=f"Rate limit exceeded for {resource}",
             code=ErrorCode.RATE_LIMITED,

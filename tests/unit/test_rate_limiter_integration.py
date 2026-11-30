@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from server.app.api.dependencies import get_rate_limiter_dep, get_settings_dep
 from server.app.exceptions import RateLimitError
 from server.app.main import app
-from server.app.rate_limiter import RateLimitConfig, RateLimiter
+from server.app.rate_limiter import RateLimitConfig, RateLimiter, budget_key
 
 client = TestClient(app)
 
@@ -59,7 +59,6 @@ class TestRateLimiterIntegration:
             )
 
         mock_limiter.check_rate_limit = raise_rate_limit
-        app.dependency_overrides[get_rate_limiter_dep] = lambda: mock_limiter
         try:
             # Create a session
             session_resp = client.post(
@@ -67,6 +66,7 @@ class TestRateLimiterIntegration:
             )
             session_id = session_resp.json()["id"]
 
+            app.dependency_overrides[get_rate_limiter_dep] = lambda: mock_limiter
             # Send a message
             response = client.post(
                 f"/sessions/{session_id}/messages",
@@ -119,7 +119,7 @@ class TestRateLimiterIntegration:
                 call_args = mock_limiter.check_rate_limit.call_args
                 if call_args:
                     key = call_args[0][0]
-                    assert "alice" in key or "user" in key.lower()
+                    assert key == budget_key({"user": "alice"})
         finally:
             app.dependency_overrides.pop(get_rate_limiter_dep, None)
             app.dependency_overrides.pop(get_settings_dep, None)

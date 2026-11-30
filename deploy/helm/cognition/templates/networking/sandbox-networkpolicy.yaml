@@ -1,16 +1,56 @@
-{{- if and (eq .Values.config.sandbox.backend "kubernetes") .Values.config.sandbox.k8s.denyEgress }}
+{{- if eq .Values.config.sandbox.backend "kubernetes" }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "cognition.fullname" . }}-sandbox-deny-egress
+  name: {{ include "cognition.fullname" . }}-sandbox
   namespace: {{ .Values.config.sandbox.k8s.namespace | default .Release.Namespace }}
   labels:
     {{- include "cognition.labels" . | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      agents.x-k8s.io/sandbox: "true"
+      cognition.io/sandbox: "true"
   policyTypes:
+    - Ingress
+    {{- if .Values.config.sandbox.k8s.denyEgress }}
     - Egress
+    {{- end }}
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- if not .Values.config.sandbox.k8s.routerPodSelector }}
+              {{- fail "kubernetes sandbox requires a nonempty routerPodSelector" }}
+              {{- end }}
+              {{- toYaml .Values.config.sandbox.k8s.routerPodSelector | nindent 14 }}
+      ports:
+        - port: 8888
+          protocol: TCP
+  {{- if .Values.config.sandbox.k8s.denyEgress }}
   egress: []
+  {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "cognition.fullname" . }}-sandbox-router
+  namespace: {{ .Values.config.sandbox.k8s.namespace | default .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml .Values.config.sandbox.k8s.routerPodSelector | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.namespace.name | default .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "cognition.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      ports:
+        - port: 8080
+          protocol: TCP
 {{- end }}

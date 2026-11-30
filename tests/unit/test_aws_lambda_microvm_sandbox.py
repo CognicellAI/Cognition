@@ -184,6 +184,13 @@ class FakeHttpClient:
         self.files: dict[str, bytes] = {}
         self.closed = False
 
+    def stream(self, method, url, **kwargs):
+        from contextlib import nullcontext
+
+        import httpx
+        response = self.request(method, url, **kwargs)
+        return nullcontext(httpx.Response(200, json=response.json(), request=httpx.Request(method, url)))
+
     def request(self, method: str, url: str, **kwargs: Any) -> FakeHttpResponse:
         self.requests.append({"method": method, "url": url, **kwargs})
         path = url.removeprefix("https://mv-123.lambda-url.aws")

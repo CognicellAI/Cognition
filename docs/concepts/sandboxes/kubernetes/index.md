@@ -229,8 +229,8 @@ When using `config.sandbox.backend: kubernetes`, the following must be installed
 
 | Prerequisite | Install | Purpose |
 |---|---|---|
-| agent-sandbox controller | `kubectl apply -f .../v0.3.10/manifest.yaml` | Reconciles Sandbox CRs into pods |
-| agent-sandbox extensions | `kubectl apply -f .../v0.3.10/extensions.yaml` | SandboxTemplate, SandboxClaim, SandboxWarmPool CRDs |
+| agent-sandbox controller | `kubectl apply -f .../v0.4.6/manifest.yaml` | Reconciles Sandbox CRs into pods |
+| agent-sandbox extensions | `kubectl apply -f .../v0.4.6/extensions.yaml` | SandboxTemplate, SandboxClaim, SandboxWarmPool CRDs |
 | sandbox-router | Deploy from [agent-sandbox router](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/python/agentic-sandbox-client/sandbox-router) | Proxies commands to sandbox pods |
 | SandboxTemplate CR | User creates this | Defines sandbox pod spec (image, resources, security) |
 

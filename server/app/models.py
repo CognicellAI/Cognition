@@ -9,9 +9,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from server.app.settings import Settings
 
 from pydantic import BaseModel
+
+from server.app.declarative import OutputFormat
 
 
 class SessionStatus(StrEnum):
@@ -155,6 +160,19 @@ class PromptConfig(BaseModel):
     type: Literal["file", "inline", "mlflow"] = "file"
     value: str = "system"
 
+    def admitted(self, settings: Settings | None = None) -> PromptConfig:
+        """Resolve a builder-visible prompt name using deployment-owned bindings."""
+        from server.app.settings import get_settings
+
+        if self.type == "inline":
+            return self
+        settings = settings or get_settings()
+        registry = (settings.registered_file_prompts if self.type == "file"
+                    else settings.registered_mlflow_prompts)
+        if self.value not in registry:
+            raise ValueError("Unknown registered prompt")
+        return PromptConfig(type=self.type, value=registry[self.value])
+
     def get_prompt_text(self, prompts_dir: str = ".cognition/prompts") -> str:
         """Resolve prompt configuration to actual text.
 
@@ -174,13 +192,23 @@ class PromptConfig(BaseModel):
             return self.value
 
         elif self.type == "file":
-            path = Path(prompts_dir) / f"{self.value}.md"
-            if not path.exists():
-                # Try without .md extension
-                path = Path(prompts_dir) / self.value
-            if not path.exists():
-                raise FileNotFoundError(f"Prompt file not found: {path}")
-            return path.read_text()
+            from server.app.execution.workspace_files import open_directory, read_bytes
+
+            relative = Path(self.value)
+            if relative.is_absolute() or ".." in relative.parts or not relative.name:
+                raise ValueError("Invalid registered prompt path")
+            folders: tuple[str, ...]
+            directory = Path(prompts_dir)
+            if directory.parts[-2:] == (".cognition", "prompts"):
+                anchor, folders = str(directory.parent.parent), (".cognition", "prompts")
+            else:
+                anchor, folders = prompts_dir, ()
+            with open_directory(anchor, folders + relative.parts[:-1]) as parent:
+                try:
+                    data = read_bytes(parent, relative.name + ".md")
+                except FileNotFoundError:
+                    data = read_bytes(parent, relative.name)
+                return data.decode("utf-8")
 
         elif self.type == "mlflow":
             # Lazy import to avoid dependency when MLflow not used
@@ -188,13 +216,17 @@ class PromptConfig(BaseModel):
                 import mlflow  # noqa: F401
                 from mlflow.genai import load_prompt
 
-                return load_prompt(self.value)  # type: ignore[no-any-return]
+                registered = load_prompt(self.value)
+                prompt_text = getattr(registered, "template", registered)
+                if not isinstance(prompt_text, str):
+                    raise ValueError("Registered prompt must contain text")
+                return prompt_text
             except ImportError:
                 raise RuntimeError(
                     "MLflow not installed. Install with: pip install mlflow[genai]"
                 ) from None
             except Exception as e:
-                raise RuntimeError(f"Failed to load MLflow prompt '{self.value}': {e}") from e
+                raise RuntimeError("Failed to load MLflow prompt") from e
 
         else:
             raise ValueError(f"Unknown prompt type: {self.type}")
@@ -227,7 +259,7 @@ class SessionConfig(BaseModel):
     temperature: float | None = None
     max_tokens: int | None = None
     recursion_limit: int | None = None
-    response_format: str | None = None
+    response_format: OutputFormat | None = None
     system_prompt: str | None = None  # Kept for backward compatibility
 
 

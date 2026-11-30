@@ -175,7 +175,7 @@ class TestAgentDefinition:
                     "mode": "allow",
                 }
             ],
-            middleware=["server.app.api.middleware.LoggingMiddleware"],
+            middleware=["tool_retry"],
             config=AgentConfig(temperature=0.3, max_tokens=2000),
         )
         assert agent.name == "security-analyzer"

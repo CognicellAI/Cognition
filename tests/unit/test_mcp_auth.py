@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 from types import SimpleNamespace
 from urllib.parse import parse_qs
@@ -37,6 +38,25 @@ from server.app.storage.mcp_oauth import (
 )
 
 
+@pytest.fixture(autouse=True)
+def transport_grants(monkeypatch):
+    routes = [
+        ("https://mcp.example.test/docs", "none", None),
+        ("https://mcp.example.test/mcp", "none", None),
+        ("https://mcp.example.test/github", "mcp_oauth", None),
+        ("https://github.test/mcp", "mcp_oauth", None),
+        ("https://mcp.example.test/direct", "static_bearer", "DIRECT_MCP_TOKEN"),
+        ("https://mcp.example.test/direct", "static_bearer", "MISSING_MCP_TOKEN"),
+        ("https://mcp-egress.internal/mcp/github", "workload_token_exchange", "egress"),
+    ]
+    monkeypatch.setenv("COGNITION_MCP_OUTBOUND_TRANSPORT_ENABLED", "true")
+    monkeypatch.setenv("COGNITION_MCP_ALLOWED_ORIGINS", '["https://mcp.example.test","https://github.test","https://mcp-egress.internal"]')
+    monkeypatch.setenv("COGNITION_MCP_BINDINGS", json.dumps([
+        {"scope": {}, "url": url, "auth_type": kind, "credential": credential}
+        for url, kind, credential in routes
+    ]))
+
+
 def _profile(**overrides) -> McpWorkloadTokenExchangeProfile:
     values = {
         "type": "oauth_token_exchange",
@@ -54,6 +74,7 @@ def test_none_connection_adds_no_authentication_or_context_headers() -> None:
         Settings(),
     )
 
+    assert callable(connection.pop("httpx_client_factory"))
     assert connection == {
         "transport": "streamable_http",
         "url": "https://mcp.example.test/docs",
@@ -510,3 +531,25 @@ def test_workload_transport_fails_when_ambient_identity_is_unavailable() -> None
         match="workload_identity_unavailable",
     ):
         mcp_config_to_connection(config, settings)
+
+
+def test_mcp_context_distinguishes_two_runs_in_the_same_thread() -> None:
+    from types import SimpleNamespace
+
+    def headers(run_id: str | None) -> dict[str, str]:
+        runtime = SimpleNamespace(
+            context={"thread_id": "shared", "run_id": run_id},
+            config={"configurable": {"thread_id": "shared"}},
+        )
+        return trusted_context_headers(
+            runtime=runtime,
+            agent_name="agent",
+            agent_revision=1,
+            effective_scope={},
+            server_alias="gateway",
+            canonical_server_uri="https://example.org/mcp",
+        )
+
+    assert headers("run-a")["X-Cognition-Run-ID"] == "run-a"
+    assert headers("run-b")["X-Cognition-Run-ID"] == "run-b"
+    assert "X-Cognition-Run-ID" not in headers(None)

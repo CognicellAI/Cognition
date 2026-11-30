@@ -7,11 +7,6 @@ metadata:
     {{- include "cognition.labels" . | nindent 4 }}
 data:
   config.yaml: |
-    {{- if .Values.config.skillSources }}
-    skill_sources:
-      {{- toYaml .Values.config.skillSources | nindent 6 }}
-    {{- end }}
-
     llm:
       provider: {{ .Values.config.llm.provider }}
       model: {{ .Values.config.llm.model }}
@@ -29,10 +24,6 @@ data:
       {{- if .Values.config.agent.memory }}
       memory:
         {{- toYaml .Values.config.agent.memory | nindent 8 }}
-      {{- end }}
-      {{- if .Values.config.agent.skills }}
-      skills:
-        {{- toYaml .Values.config.agent.skills | nindent 8 }}
       {{- end }}
   
   AGENTS.md: |

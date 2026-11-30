@@ -8,12 +8,17 @@ Layer: 3 (Execution)
 
 from __future__ import annotations
 
-import io
+import base64
+import inspect
 import json
-import tarfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+from uuid import uuid4
+
+from server.app.execution import workspace_files
 
 
 @dataclass
@@ -78,26 +83,24 @@ class DockerExecutionBackend:
         self.host_workspace = host_workspace or str(self.root_dir)
         self.workspace_root = workspace_root.rstrip("/") or "/"
         self._container: Any = None
+        self._assignment = uuid4().hex
+        self._retired = False
+        self._container_lock = threading.RLock()
 
     def _ensure_container(self) -> None:
         """Ensure container is running."""
 
-        import docker
+        with self._container_lock:
+            self._start_container()
 
+    def _start_container(self) -> None:
+        from docker.client import DockerClient  # type: ignore[import-not-found]
+
+        if self._retired:
+            raise RuntimeError("Docker assignment retired")
         if self._container is None:
-            client = docker.from_env()  # type: ignore[attr-defined]
-            container_name = f"cognition-{self.sandbox_id}"
-
-            # Check if container already exists
-            try:
-                existing = client.containers.get(container_name)
-                if existing.status == "running":
-                    self._container = existing
-                    return
-                else:
-                    existing.remove(force=True)
-            except docker.errors.NotFound:  # type: ignore[attr-defined]
-                pass  # Expected: no existing container, proceed to create
+            client = DockerClient.from_env()
+            container_name = f"cognition-{self._assignment}"
 
             # Create and start new container with security hardening:
             # - cap_drop=ALL: Remove all Linux capabilities
@@ -142,222 +145,116 @@ class DockerExecutionBackend:
         timeout: float | None,
     ) -> ExecutionResult:
         """Execute an argv in the container and normalize its response."""
-        import structlog
+        deadline = 300 if timeout is None else timeout
+        if not 0 < deadline <= 3600:
+            raise ValueError("Command deadline must be within 3600 seconds")
+        self._ensure_container()
+        container = self._container
 
-        logger = structlog.get_logger(__name__)
+        def run() -> ExecutionResult:
+            api = container.client.api
+            exec_id = api.exec_create(container.id, command, workdir=self.workspace_root)["Id"]
+            data = bytearray()
+            truncated = False
+            for chunk in api.exec_start(exec_id, stream=True):
+                space = 100_000 - len(data)
+                data.extend(chunk[:space])
+                truncated |= len(chunk) > space
+            status = api.exec_inspect(exec_id)
+            if status["Running"] or status["ExitCode"] is None:
+                raise RuntimeError("Command exit unavailable")
+            return ExecutionResult(data.decode(errors="replace"), status["ExitCode"], truncated)
+
+        pool = ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(run)
+        try:
+            return future.result(timeout=deadline)
+        except TimeoutError:
+            self._retired = True
+            self.terminate()
+            return ExecutionResult("Command deadline exceeded", 124)
+        except Exception:
+            self._retired = True
+            self.terminate()
+            raise RuntimeError("Docker command outcome unavailable") from None
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    def _file_operation(self, op: str, path: str, **params: Any) -> dict:
+        """Send bounded JSON over the exec stdin socket to the assigned container."""
+        from docker.utils.socket import frames_iter  # type: ignore[import-not-found]
 
         self._ensure_container()
+        container = self._container
+        wire = json.dumps({"op": op, "path": path, **params}).encode() + b"\n"
+        if len(wire) > workspace_files.WIRE_LIMIT:
+            raise ValueError("File request exceeds transfer limit")
+        api = container.client.api
+        command = ["python", "-I", "-c", inspect.getsource(workspace_files), self.workspace_root]
+        exec_id = api.exec_create(container.id, command, stdin=True, workdir=self.workspace_root)["Id"]
+        channel = api.exec_start(exec_id, socket=True)
         try:
-            exit_code, output = self._container.exec_run(
-                cmd=command,
-                workdir=self.workspace_root,
-            )
-
-            if isinstance(output, bytes):
-                output = output.decode("utf-8", errors="replace")
-
-            max_size = 100000
-            truncated = len(output) > max_size
-            output = output[:max_size] if truncated else output
-
-            return ExecutionResult(output=output, exit_code=exit_code, truncated=truncated)
-        except Exception as e:
-            logger.error("Docker execution failed", error=str(e))
-            return ExecutionResult(output=f"Error: {e}", exit_code=-1, truncated=False)
+            sock = getattr(channel, "_sock", channel)
+            sock.settimeout(60)
+            sock.sendall(wire)
+            response = bytearray()
+            for stream, chunk in frames_iter(channel, tty=False):
+                if stream != 1 or len(response) + len(chunk) > workspace_files.WIRE_LIMIT:
+                    raise OSError("Invalid workspace response")
+                response.extend(chunk)
+        finally:
+            channel.close()
+        if api.exec_inspect(exec_id)["ExitCode"] != 0:
+            raise OSError("Workspace operation failed")
+        result = json.loads(response)
+        if not isinstance(result, dict):
+            raise OSError("Invalid workspace response")
+        if result.get("error") == "file_not_found":
+            raise FileNotFoundError(path)
+        if result.get("error"):
+            raise ValueError("Workspace entry unavailable")
+        return result
 
     def read_file(self, path: str) -> str:
-        """Read a UTF-8 file through the container archive API."""
-        return self.read_file_bytes(path).decode("utf-8")
+        return self.read_file_bytes(path).decode()
 
     def read_file_bytes(self, path: str) -> bytes:
-        """Read bytes from the sandbox without touching the host filesystem."""
-        self._ensure_container()
-        stream, _stat = self._container.get_archive(f"{self.workspace_root}/{path}")
-        archive = io.BytesIO(b"".join(stream))
-        with tarfile.open(fileobj=archive, mode="r:*") as tar:
-            members = tar.getmembers()
-            if len(members) != 1 or not members[0].isfile():
-                raise IsADirectoryError(path)
-            extracted = tar.extractfile(members[0])
-            if extracted is None:
-                raise FileNotFoundError(path)
-            return extracted.read()
+        return base64.b64decode(self._file_operation("download", path)["data"], validate=True)
 
     def write_file(self, path: str, content: str) -> None:
-        """Write a UTF-8 file through the container archive API."""
-        self.write_file_bytes(path, content.encode("utf-8"))
+        self.write_file_bytes(path, content.encode())
 
     def write_file_bytes(self, path: str, content: bytes) -> None:
-        """Write bytes into the sandbox without a host temporary file."""
-        self._ensure_container()
-        relative = Path(path)
-        parent = relative.parent.as_posix()
-        destination = self.workspace_root if parent == "." else f"{self.workspace_root}/{parent}"
-        mkdir_result = self.execute_argv(["mkdir", "-p", destination])
-        if mkdir_result.exit_code != 0:
-            raise OSError(mkdir_result.output)
-
-        archive = io.BytesIO()
-        with tarfile.open(fileobj=archive, mode="w") as tar:
-            info = tarfile.TarInfo(relative.name)
-            info.size = len(content)
-            info.mode = 0o644
-            tar.addfile(info, io.BytesIO(content))
-        archive.seek(0)
-        if not self._container.put_archive(destination, archive.read()):
-            raise OSError(f"Container rejected file upload: {path}")
+        if len(content) > workspace_files.FILE_LIMIT:
+            raise ValueError("File exceeds transfer limit")
+        self._file_operation("upload", path, data=base64.b64encode(content).decode())
 
     def list_files(self, path: str = ".") -> list[dict]:
-        """List files by running a fixed inspection script in the sandbox."""
-        script = """
-import json
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[2])
-target = (root / sys.argv[1]).resolve()
-if root != target and root not in target.parents:
-    raise SystemExit(2)
-if not target.exists():
-    raise SystemExit(3)
-if not target.is_dir():
-    raise SystemExit(4)
-rows = []
-for child in target.iterdir():
-    resolved = child.resolve()
-    if root != resolved and root not in resolved.parents:
-        continue
-    relative = child.relative_to(root).as_posix()
-    rows.append({
-        "path": "/" + relative + ("/" if child.is_dir() else ""),
-        "is_dir": child.is_dir(),
-        "size": child.stat().st_size if child.is_file() else 0,
-    })
-print(json.dumps(sorted(rows, key=lambda row: row["path"])))
-"""
-        result = self.execute_argv(["python", "-c", script, path, self.workspace_root])
-        if result.exit_code == 3:
-            raise FileNotFoundError(path)
-        if result.exit_code == 4:
-            raise NotADirectoryError(path)
-        if result.exit_code != 0:
-            raise OSError(result.output)
-        value = json.loads(result.output)
-        if not isinstance(value, list):
-            raise OSError("Invalid sandbox listing response")
-        return value
+        return cast(list[dict[str, Any]], self._file_operation("ls", path)["entries"])
 
     def path_exists(self, path: str) -> bool:
-        """Return whether a sandbox path exists without host path inspection."""
-        script = """
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[2])
-target = (root / sys.argv[1]).resolve()
-if root != target and root not in target.parents:
-    raise SystemExit(2)
-raise SystemExit(0 if target.exists() else 1)
-"""
-        return self.execute_argv(["python", "-c", script, path, self.workspace_root]).exit_code == 0
+        try:
+            return bool(self._file_operation("exists", path)["exists"])
+        except FileNotFoundError:
+            return False
 
     def glob_files(self, pattern: str, path: str = ".") -> list[dict[str, Any]]:
-        """Run glob discovery inside the sandbox."""
-        script = """
-import json
-import pathlib
-import sys
+        return cast(list[dict[str, Any]], self._file_operation("glob", path, pattern=pattern)["matches"])
 
-root = pathlib.Path(sys.argv[3])
-base = (root / sys.argv[2]).resolve()
-if root != base and root not in base.parents:
-    raise SystemExit(2)
-rows = []
-if base.is_dir():
-    for child in base.glob(sys.argv[1]):
-        resolved = child.resolve()
-        if root != resolved and root not in resolved.parents:
-            continue
-        relative = child.relative_to(root).as_posix()
-        rows.append({
-            "path": "/" + relative + ("/" if child.is_dir() else ""),
-            "is_dir": child.is_dir(),
-            "size": child.stat().st_size if child.is_file() else 0,
-        })
-print(json.dumps(sorted(rows, key=lambda row: row["path"])))
-"""
-        result = self.execute_argv(
-            ["python", "-c", script, pattern, path, self.workspace_root]
-        )
-        if result.exit_code != 0:
-            raise OSError(result.output)
-        value = json.loads(result.output)
-        if not isinstance(value, list):
-            raise OSError("Invalid sandbox glob response")
-        return value
-
-    def grep_files(
-        self,
-        pattern: str,
-        path: str = ".",
-        glob: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Run bounded literal text search inside the sandbox."""
-        script = """
-import fnmatch
-import json
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[4])
-base = (root / sys.argv[2]).resolve()
-if root != base and root not in base.parents:
-    raise SystemExit(2)
-file_glob = sys.argv[3] or None
-files = [base] if base.is_file() else base.rglob("*") if base.is_dir() else []
-rows = []
-for child in files:
-    if not child.is_file() or (file_glob and not fnmatch.fnmatch(child.name, file_glob)):
-        continue
-    resolved = child.resolve()
-    if root != resolved and root not in resolved.parents:
-        continue
-    try:
-        text = child.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        continue
-    for number, line in enumerate(text.splitlines(), start=1):
-        if sys.argv[1] in line:
-            rows.append({
-                "path": "/" + child.relative_to(root).as_posix(),
-                "line": number,
-                "text": line,
-            })
-            if len(rows) >= 1000:
-                break
-    if len(rows) >= 1000:
-        break
-print(json.dumps(rows))
-"""
-        result = self.execute_argv(
-            ["python", "-c", script, pattern, path, glob or "", self.workspace_root]
-        )
-        if result.exit_code != 0:
-            raise OSError(result.output)
-        value = json.loads(result.output)
-        if not isinstance(value, list):
-            raise OSError("Invalid sandbox grep response")
-        return value
+    def grep_files(self, pattern: str, path: str = ".", glob: str | None = None) -> list[dict[str, Any]]:
+        return cast(list[dict[str, Any]], self._file_operation("grep", path, pattern=pattern, glob=glob)["matches"])
 
     def terminate(self) -> None:
         """Stop and remove the per-session container deterministically."""
-        if self._container is None:
-            return
-        container = self._container
-        self._container = None
-        try:
-            container.remove(force=True)
-        except Exception:
-            # Surface teardown failures to the lifecycle manager.
-            self._container = container
-            raise
+        with self._container_lock:
+            self._retired = True
+            if self._container is None:
+                return
+            # Keep the handle and prevent replacement until the daemon confirms removal.
+            from docker.errors import NotFound  # type: ignore[import-not-found]
+
+            try:
+                self._container.remove(force=True)
+            except NotFound:
+                pass
+            self._container = None

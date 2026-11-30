@@ -203,6 +203,9 @@ async def _build_client(
     artifact_store = artifact_store or MemoryArtifactStore()
 
     class _Settings:
+        rate_limit_per_minute = 60
+        rate_limit_burst = 10
+        rate_limit_max_buckets = 64
         scope_keys = ["account"]
         scoping_enabled = True
         workspace_path = tmp_path

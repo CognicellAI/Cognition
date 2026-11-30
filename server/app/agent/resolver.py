@@ -15,6 +15,7 @@ from langchain_core.language_models import BaseChatModel
 from server.app.agent.definition import AgentDefinition
 from server.app.exceptions import LLMProviderConfigError
 from server.app.settings import Settings
+from server.app.storage.config_models import ProviderConfig
 from server.app.storage.config_store import ConfigStore
 
 logger = structlog.get_logger(__name__)
@@ -33,6 +34,12 @@ class SelectedModelTarget:
     api_key_env: str | None = None
     max_retries: int | None = None
     timeout: int | None = None
+
+    @classmethod
+    def from_provider(cls, row: ProviderConfig) -> SelectedModelTarget:
+        return cls(provider=row.provider, model_id=row.model, provider_id=row.id,
+                   base_url=row.base_url, region=row.region, role_arn=row.role_arn,
+                   api_key_env=row.api_key_env, max_retries=row.max_retries, timeout=row.timeout)
 
     def to_safe_manifest(self) -> dict[str, Any]:
         """Return credential-free provider selection data for run manifests."""
@@ -170,6 +177,23 @@ class RuntimeResolver:
     # Provider / model resolution
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _http_model(model_id: str, options: dict[str, Any]) -> BaseChatModel:
+        """Pin redirect policy on the actual pooled clients used by the pinned SDKs."""
+        import httpx2
+
+        model = cast(Any, init_chat_model(model_id, **options))
+        if options["model_provider"] == "openai":
+            clients = (model.root_client, model.root_async_client)
+        else:
+            clients = (model._client, model._async_client)
+        for sdk in clients:
+            http = sdk._client
+            if not isinstance(http, (httpx2.Client, httpx2.AsyncClient)):
+                raise LLMProviderConfigError(provider=options["model_provider"], reason="Unsupported provider transport")
+            http.follow_redirects = False
+        return cast(BaseChatModel, model)
+
     def build_model(
         self,
         provider: str,
@@ -198,8 +222,7 @@ class RuntimeResolver:
                 kwargs["stream_usage"] = True
                 if resolved_key:
                     kwargs["api_key"] = resolved_key
-                if base_url or self._settings.openai_api_base:
-                    kwargs["base_url"] = base_url or self._settings.openai_api_base
+                kwargs["base_url"] = base_url or self._settings.openai_api_base or "https://api.openai.com/v1"
                 if temperature is not None:
                     kwargs["temperature"] = temperature
                 if max_tokens is not None:
@@ -208,10 +231,10 @@ class RuntimeResolver:
                     kwargs["max_retries"] = max_retries
                 if timeout is not None:
                     kwargs["timeout"] = timeout
-                return cast(BaseChatModel, init_chat_model(model_id, **kwargs))
+                return self._http_model(model_id, kwargs)
 
             elif provider == "anthropic":
-                kwargs = {"model_provider": "anthropic"}
+                kwargs = {"model_provider": "anthropic", "base_url": base_url or "https://api.anthropic.com"}
                 if api_key:
                     kwargs["api_key"] = api_key
                 if temperature is not None:
@@ -222,7 +245,7 @@ class RuntimeResolver:
                     kwargs["max_retries"] = max_retries
                 if timeout is not None:
                     kwargs["timeout"] = timeout
-                return cast(BaseChatModel, init_chat_model(model_id, **kwargs))
+                return self._http_model(model_id, kwargs)
 
             elif provider == "bedrock":
                 return self._build_bedrock_model(
@@ -259,10 +282,11 @@ class RuntimeResolver:
                     compat_kwargs["max_retries"] = max_retries
                 if timeout is not None:
                     compat_kwargs["timeout"] = timeout
-                return cast(BaseChatModel, init_chat_model(model_id, **compat_kwargs))
+                return self._http_model(model_id, compat_kwargs)
 
             elif provider == "google_genai":
-                kwargs = {"model_provider": "google_genai"}
+                kwargs = {"model_provider": "google_genai", "vertexai": False, "client_args": {"follow_redirects": False, "trust_env": False},
+                          "base_url": base_url or "https://generativelanguage.googleapis.com"}
                 if api_key:
                     kwargs["api_key"] = api_key
                 if temperature is not None:
@@ -276,15 +300,22 @@ class RuntimeResolver:
                 return cast(BaseChatModel, init_chat_model(model_id, **kwargs))
 
             elif provider == "google_vertexai":
-                kwargs = {"model_provider": "google_vertexai"}
-                if temperature is not None:
-                    kwargs["temperature"] = temperature
-                if max_tokens is not None:
-                    kwargs["max_tokens"] = max_tokens
-                if max_retries is not None:
-                    kwargs["max_retries"] = max_retries
-                if timeout is not None:
-                    kwargs["timeout"] = timeout
+                import google.auth
+
+                location = region or "global"
+                if not self._settings.vertex_project:
+                    raise LLMProviderConfigError(provider=provider, reason="Vertex project unavailable")
+                credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+                hostname = "aiplatform.googleapis.com" if location == "global" else f"{location}-aiplatform.googleapis.com"
+                kwargs = {
+                    "model_provider": "google_genai", "vertexai": True, "project": self._settings.vertex_project,
+                    "location": location, "credentials": credentials, "base_url": f"https://{hostname}",
+                    "client_args": {"follow_redirects": False, "trust_env": False},
+                }
+                kwargs.update({key: value for key, value in (
+                    ("temperature", temperature), ("max_tokens", max_tokens), ("max_retries", max_retries),
+                    ("timeout", timeout),
+                ) if value is not None})
                 return cast(BaseChatModel, init_chat_model(model_id, **kwargs))
 
             else:
@@ -298,7 +329,7 @@ class RuntimeResolver:
         except Exception as exc:
             raise LLMProviderConfigError(
                 provider=provider,
-                reason=str(exc),
+                reason="Provider construction failed",
             ) from exc
 
     def _build_bedrock_model(
@@ -316,6 +347,7 @@ class RuntimeResolver:
 
         resolved_region = region or self._settings.aws_region
         botocore_config = Config(
+            ignore_configured_endpoint_urls=True,
             read_timeout=timeout or 120,
             connect_timeout=10,
             retries={"max_attempts": max_retries + 1, "mode": "standard"}
@@ -341,7 +373,7 @@ class RuntimeResolver:
         if resolved_role_arn:
             import boto3
 
-            sts = boto3.client("sts", region_name=resolved_region)
+            sts = boto3.client("sts", region_name=resolved_region, config=botocore_config)
             assumed = sts.assume_role(
                 RoleArn=resolved_role_arn,
                 RoleSessionName="cognition-bedrock-session",
@@ -459,7 +491,64 @@ class RuntimeResolver:
             target,
             session=session,
             agent_def=agent_def,
+            scope=scope,
         )
+
+    def declared_target(self, provider: str | None, model: str | None, scope: dict[str, str]) -> SelectedModelTarget:
+        """Resolve a named binding or an unambiguous model-only declaration."""
+        if not model:
+            raise LLMProviderConfigError(provider=provider or "none", reason="A model is required")
+        grants = self._settings.provider_bindings
+        named = grants.get(provider) if provider and isinstance(grants, dict) else None
+        if named is not None:
+            matches = [(provider, named)] if named.admits(scope) and model in named.models else []
+        elif provider:
+            return SelectedModelTarget(provider=provider, model_id=model)
+        else:
+            matches = [(key, grant) for key, grant in grants.items() if grant.admits(scope) and model in grant.models]
+        if len(matches) != 1:
+            raise LLMProviderConfigError(provider=provider or "selection", reason="Provider binding unavailable")
+        key, grant = matches[0]
+        return SelectedModelTarget(provider=grant.provider, model_id=model, provider_id=key,
+            base_url=grant.base_url, api_key_env=grant.api_key_env, region=grant.region, role_arn=grant.role_arn)
+
+    @staticmethod
+    def bound_api_key(target: SelectedModelTarget) -> str | None:
+        if target.api_key_env:
+            value = os.environ.get(target.api_key_env)
+            if not value:
+                raise LLMProviderConfigError(provider=target.provider, reason="Provider credential unavailable")
+            return value
+        # These SDKs otherwise read the process credential even on a keyless binding.
+        if target.provider in {"openai", "openai_compatible", "anthropic", "google_genai"}:
+            return "cognition-no-credential"
+        return None
+
+    def admit_target(self, target: SelectedModelTarget, scope: dict[str, str], *, require_credential: bool = True) -> None:
+        """Check the effective destination and credential together before credential lookup."""
+        if target.provider == "mock" and not any(
+            (target.base_url, target.api_key_env, target.role_arn, target.region)
+        ):
+            return
+        if target.provider == "google_vertexai" and (
+            not self._settings.vertex_project or target.api_key_env or target.base_url or target.role_arn
+        ):
+            raise LLMProviderConfigError(provider=target.provider, reason="Vertex requires a deployment project and ADC")
+        matches = [
+            binding for name, binding in self._settings.provider_bindings.items()
+            if (target.provider_id is None or target.provider_id == name)
+            and binding.admits(scope)
+            and binding.provider == target.provider
+            and target.model_id in binding.models
+            and binding.api_key_env == target.api_key_env
+            and binding.base_url == self._resolve_base_url(target.provider, target.base_url)
+            and binding.region == self._resolve_region(target.provider, target.region)
+            and binding.role_arn == self._resolve_role_arn(target.provider, target.role_arn)
+        ]
+        if len(matches) != 1:
+            raise LLMProviderConfigError(provider=target.provider, reason="Provider binding unavailable")
+        if require_credential and target.api_key_env and not os.environ.get(target.api_key_env):
+            raise LLMProviderConfigError(provider=target.provider, reason="Provider credential unavailable")
 
     def resolve_model_config_for_target(
         self,
@@ -467,13 +556,15 @@ class RuntimeResolver:
         *,
         session: Any,
         agent_def: Any | None = None,
+        scope: dict[str, str] | None = None,
     ) -> ResolvedModelConfig:
         """Resolve a model config from an already-selected provider target."""
+        self.admit_target(target, scope if scope is not None else getattr(session, "scopes", {}) or {})
         recursion_limit = self._resolve_recursion_limit(session=session, agent_def=agent_def)
         return ResolvedModelConfig(
             provider=target.provider,
             model_id=target.model_id,
-            api_key=os.environ.get(target.api_key_env) if target.api_key_env else None,
+            api_key=self.bound_api_key(target),
             base_url=self._resolve_base_url(target.provider, target.base_url),
             region=self._resolve_region(target.provider, target.region),
             role_arn=self._resolve_role_arn(target.provider, target.role_arn),
@@ -507,6 +598,7 @@ class RuntimeResolver:
                     "timeout": resolved_identity.get("timeout"),
                 }
         target = SelectedModelTarget.from_manifest(target_data)
+        self.admit_target(target, getattr(session, "scopes", {}) or {})
         recursion_raw = provider.get("recursion_limit") if isinstance(provider, dict) else None
         recursion_limit = (
             int(recursion_raw)
@@ -516,7 +608,7 @@ class RuntimeResolver:
         return ResolvedModelConfig(
             provider=target.provider,
             model_id=target.model_id,
-            api_key=os.environ.get(target.api_key_env) if target.api_key_env else None,
+            api_key=self.bound_api_key(target),
             base_url=target.base_url,
             region=target.region,
             role_arn=target.role_arn,
@@ -628,28 +720,10 @@ class RuntimeResolver:
                         "Set SessionConfig.model alongside SessionConfig.provider."
                     ),
                 )
-            return SelectedModelTarget(
-                provider=prov,
-                model_id=mod,
-            )
+            return self.declared_target(prov, mod, scope or {})
 
-        if agent_def and agent_def.config and agent_def.config.provider:
-            provider = agent_def.config.provider
-            model_id = agent_def.config.model
-            if not model_id:
-                raise LLMProviderConfigError(
-                    provider=provider,
-                    reason=(
-                        "Agent config specifies provider but no model. "
-                        "Set AgentConfig.model alongside AgentConfig.provider."
-                    ),
-                )
-            logger.debug(
-                "Using agent-level provider override",
-                provider=provider,
-                model=model_id,
-            )
-            return SelectedModelTarget(provider=provider, model_id=model_id)
+        if agent_def and agent_def.config and (agent_def.config.provider or agent_def.config.model):
+            return self.declared_target(agent_def.config.provider, agent_def.config.model, scope or {})
 
         if self._store is None:
             raise LLMProviderConfigError(
@@ -712,12 +786,13 @@ class RuntimeResolver:
             ) from exc
 
         if provider_config is None:
-            raise LLMProviderConfigError(
-                provider=provider_id,
-                reason=(
-                    f"Provider config '{provider_id}' not found in ConfigStore. "
-                    "Check that the provider_id matches an existing provider config ID."
-                ),
+            binding = self._settings.provider_bindings.get(provider_id)
+            if binding is None or not binding.admits(scope or {}) or len(binding.models) != 1:
+                raise LLMProviderConfigError(provider=provider_id, reason="Provider binding unavailable")
+            return SelectedModelTarget(
+                provider=binding.provider, provider_id=provider_id, model_id=binding.models[0],
+                base_url=binding.base_url, role_arn=binding.role_arn, api_key_env=binding.api_key_env,
+                region=binding.region,
             )
         if not provider_config.enabled:
             raise LLMProviderConfigError(

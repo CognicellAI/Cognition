@@ -20,6 +20,7 @@ from server.app.agent.definition import (
     HumanInTheLoopConfig,
     PublicationPolicy,
 )
+from server.app.declarative import MiddlewareSpec, OutputFormat
 from server.app.models import Session as CoreSession
 from server.app.models import SessionConfig
 from server.app.models import SessionEvent as CoreSessionEvent
@@ -537,7 +538,7 @@ class HealthStatus(BaseModel):
 
     status: Literal["healthy", "unhealthy"] = Field(..., description="Overall health status")
     version: str = Field(..., description="Server version")
-    active_sessions: int = Field(..., description="Number of open non-terminal sessions")
+    active_sessions: int | None = Field(default=None, description="Deprecated. Liveness does not count sessions.")
     circuit_breakers: list[CircuitBreakerStatus] = Field(
         default_factory=list, description="Circuit breaker status for each provider"
     )
@@ -704,7 +705,7 @@ class GlobalAgentDefaultsResponse(BaseModel):
     async_subagents: list[AsyncSubagentConfig] = Field(default_factory=list)
     interrupt_on: dict[str, Any] = Field(default_factory=dict)
     permissions: list[dict[str, Any]] = Field(default_factory=list)
-    response_format: str | None = None
+    response_format: OutputFormat | None = None
     tool_token_limit_before_evict: int | None = None
     context_policy: ContextPolicy | None = None
     recursion_limit: int
@@ -718,7 +719,7 @@ class GlobalAgentDefaultsUpdate(BaseModel):
     async_subagents: list[AsyncSubagentConfig] | None = None
     interrupt_on: dict[str, HumanInTheLoopConfig] | None = None
     permissions: list[FilesystemPermissionConfig] | None = None
-    response_format: str | None = None
+    response_format: OutputFormat | None = None
     tool_token_limit_before_evict: int | None = None
     context_policy: ContextPolicy | None = None
     recursion_limit: int | None = None
@@ -875,7 +876,7 @@ class AgentResponse(BaseModel):
         None, description="Full runtime config for this agent"
     )
     publication: PublicationPolicy | None = None
-    response_format: str | None = Field(None, description="Structured output schema path")
+    response_format: OutputFormat | None = Field(None, description="Registered output schema name or inline JSON object schema")
     interrupt_on: dict[str, dict[str, Any]] = Field(
         default_factory=dict,
         description="Tool-name to HITL requirement or rich approval config map",
@@ -1220,8 +1221,8 @@ class AgentCreate(BaseModel):
     interrupt_on: dict[str, HumanInTheLoopConfig] = Field(default_factory=dict)
     permissions: list[FilesystemPermissionConfig] = Field(default_factory=list)
     publication: PublicationPolicy | None = None
-    response_format: str | None = Field(
-        default=None, description="Dotted path to structured output schema"
+    response_format: OutputFormat | None = Field(
+        default=None, description="Registered output schema name or inline JSON object schema"
     )
     model: str | None = Field(default=None, description="Default model override")
     temperature: float | None = Field(default=None)
@@ -1241,7 +1242,7 @@ class AgentCreate(BaseModel):
         default=None,
         description="Trusted IAM role ARN assigned to this agent's sandbox runtime.",
     )
-    middleware: list[Any] = Field(default_factory=list)
+    middleware: list[MiddlewareSpec] = Field(default_factory=list)
     mcp: AgentMcpConfig = Field(default_factory=AgentMcpConfig)
     subagents: list[dict[str, Any]] = Field(default_factory=list)
     async_subagents: list[AsyncSubagentConfig] = Field(default_factory=list)
@@ -1273,7 +1274,7 @@ class AgentUpdate(BaseModel):
     subagents: list[dict[str, Any]] | None = None
     async_subagents: list[AsyncSubagentConfig] | None = None
     publication: PublicationPolicy | None = None
-    response_format: str | None = None
+    response_format: OutputFormat | None = None
     model: str | None = None
     temperature: float | None = None
     max_tokens: int | None = None
@@ -1286,5 +1287,5 @@ class AgentUpdate(BaseModel):
     timeout_seconds: float | None = None
     sandbox_profile: str | None = None
     sandbox_execution_role_arn: str | None = None
-    middleware: list[Any] | None = None
+    middleware: list[MiddlewareSpec] | None = None
     mcp: AgentMcpConfig | None = None

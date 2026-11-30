@@ -18,7 +18,7 @@ from server.app.api.dependencies import (
     set_config_store,
 )
 from server.app.main import app
-from server.app.models import RunStatus, SessionStatus
+from server.app.models import RunStatus
 from server.app.runtime_projection import RuntimeProjectionService
 from server.app.settings import Settings
 
@@ -44,6 +44,28 @@ def setup_agent_registry():
         yield
 
 
+@pytest.fixture(autouse=True)
+def catalog_binding_settings(monkeypatch):
+    from server.app.capability_bindings import ProviderBinding
+    from server.app.settings import get_settings
+
+    catalog = {
+        "session-openai-compatible": ("openai_compatible", "google/gemini-3-flash-preview"),
+        "session-openai-compatible-ambiguous": ("openai_compatible", "shared-model"),
+        "session-openai-ambiguous": ("openai", "shared-model"),
+        "catalog-openai": ("openai", "gpt-4o"),
+        "catalog-openai-2": ("openai", "gpt-4o"),
+        "catalog-openai-3": ("openai", "gpt-4o"),
+        "catalog-anthropic-2": ("anthropic", "claude-sonnet-4-6"),
+    }
+    grants = {
+        name: ProviderBinding(scope={}, provider=provider, models=[model],
+            base_url="https://openrouter.ai/api/v1" if provider == "openai_compatible" else None)
+        for name, (provider, model) in catalog.items()
+    }
+    monkeypatch.setattr(get_settings(), "provider_bindings", grants)
+
+
 class TestHealthEndpoints:
     """Test health check endpoints."""
 
@@ -57,31 +79,17 @@ class TestHealthEndpoints:
         assert "active_sessions" in data
         assert "timestamp" in data
 
-    def test_health_active_sessions_excludes_terminal_sessions(self):
-        """Health active_sessions reports non-terminal sessions only."""
+    def test_health_is_independent_of_storage(self):
+        def unavailable():
+            raise AssertionError("Liveness accessed storage")
 
-        class FakeStorage:
-            async def list_sessions(self):
-                from types import SimpleNamespace
-
-                return [
-                    SimpleNamespace(status=SessionStatus.IDLE),
-                    SimpleNamespace(status=SessionStatus.ACTIVE),
-                    SimpleNamespace(status=SessionStatus.WAITING_FOR_APPROVAL),
-                    SimpleNamespace(status=SessionStatus.DONE),
-                    SimpleNamespace(status=SessionStatus.FAILED),
-                    SimpleNamespace(status=SessionStatus.ABORTED),
-                    SimpleNamespace(status=SessionStatus.EXPIRED),
-                ]
-
-        app.dependency_overrides[get_storage_backend_dep] = lambda: FakeStorage()
+        app.dependency_overrides[get_storage_backend_dep] = unavailable
         try:
             response = client.get("/health")
         finally:
-            app.dependency_overrides.pop(get_storage_backend_dep, None)
-
+            app.dependency_overrides.pop(get_storage_backend_dep)
         assert response.status_code == 200
-        assert response.json()["active_sessions"] == 3
+        assert response.json()["active_sessions"] is None
 
     def test_ready_check(self):
         """Test ready endpoint returns ready status."""
@@ -111,13 +119,13 @@ class TestHealthEndpoints:
         """Unhandled 500 responses must not expose raw exception text."""
 
         class FailingStorage:
-            async def list_sessions(self):
+            async def list_sessions(self, **kwargs):
                 raise RuntimeError("secret database path /private/tenant/acme")
 
         app.dependency_overrides[get_storage_backend_dep] = lambda: FailingStorage()
         redacting_client = TestClient(app, raise_server_exceptions=False)
         try:
-            response = redacting_client.get("/health")
+            response = redacting_client.get("/sessions")
         finally:
             app.dependency_overrides.pop(get_storage_backend_dep, None)
 
@@ -325,7 +333,7 @@ class TestSessionEndpoints:
             json={"config": {"model": "shared-model"}},
         )
         assert response.status_code == 422
-        assert "multiple provider types" in response.json()["detail"]
+        assert "multiple provider bindings" in response.json()["detail"]
 
     def test_update_session_model_only_rejects_unknown_model(self):
         create_resp = client.post(
@@ -991,7 +999,7 @@ class TestScopedSessionAgentName:
             scope_keys=["tenant", "user"],
         )
         app.dependency_overrides[get_settings_dep] = lambda: scoped_settings
-        name = f"kennel-testing-lab-lambda-microvm-smoke-{uuid.uuid4().hex[:8]}"
+        name = f"scoped-agent-{uuid.uuid4().hex[:8]}"
         headers = {
             "X-Cognition-Scope-Tenant": "kennel-testing-lab",
             "X-Cognition-Scope-User": "kennel-surface-lambda-microvm-smoke",
@@ -1007,10 +1015,9 @@ class TestScopedSessionAgentName:
                 headers=headers,
                 json={
                     "name": name,
-                    "description": "Kennel scoped Lambda MicroVM smoke agent",
+                    "description": "Scoped session test agent",
                     "system_prompt": "You are a scoped smoke-test agent.",
                     "mode": "primary",
-                    "sandbox_profile": "lambda-microvm-smoke",
                 },
             )
             assert create_agent_resp.status_code == 201, create_agent_resp.text

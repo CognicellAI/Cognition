@@ -49,7 +49,7 @@ Set `ttl` to automatically delete the sandbox after N seconds. This is implement
 
 ## Requirements
 
-- [agent-sandbox controller](https://github.com/kubernetes-sigs/agent-sandbox) v0.3.10+ installed in your Kubernetes cluster
+- [agent-sandbox controller](https://github.com/kubernetes-sigs/agent-sandbox) with the v1alpha1 template API (v0.3.10–v0.4.6) installed in your Kubernetes cluster
 - [agent-sandbox extensions](https://github.com/kubernetes-sigs/agent-sandbox) (SandboxTemplate, SandboxClaim CRDs)
 - sandbox-router service running and accessible
 - SandboxTemplate CR matching the `template` parameter with writable `/tmp` and `/workspace` volume mounts

@@ -23,6 +23,36 @@ from server.app.storage.mcp_readiness import (
 client = TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def agent_capabilities(monkeypatch):
+    from server.app.capability_bindings import AsyncDelegateBinding, ProviderBinding, SandboxBinding
+    from server.app.storage.common import canonical_json_digest
+    from server.app.storage.config_models import SandboxProfile
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "aws_lambda_microvm_default_profile", "synthetic-runtime")
+    monkeypatch.setattr(settings, "openai_compatible_base_url", "https://catalog.example/v1")
+    monkeypatch.setattr(settings, "provider_bindings", {
+        "bedrock": ProviderBinding(scope={}, provider="bedrock", models=["test-model"], region=settings.aws_region),
+        "openai": ProviderBinding(scope={}, provider="openai", models=["test-model"]),
+        "compatible": ProviderBinding(scope={}, provider="openai_compatible", models=["google/gemini-3-flash-preview"],
+            base_url="https://catalog.example/v1"),
+    })
+    monkeypatch.setattr(settings, "async_delegate_bindings", [
+        AsyncDelegateBinding(scope={}, url="https://agents.example.com", graph_id="research_graph")
+    ])
+    bindings = []
+    for name, role in (("lambda-default", "cognition-agent-runtime"), ("lambda-vpc", "cognition-agent-vpc"),
+                       ("synthetic-runtime", "synthetic")):
+        arn = f"arn:aws:iam::123456789012:role/{role}"
+        profile = SandboxProfile(name=name, region="us-east-1", default_execution_role_arn=arn,
+            image_arn=f"arn:aws:lambda:us-east-1:123456789012:microvm-image:{name}")
+        asyncio.run(get_config_store().upsert_sandbox_profile(profile))
+        bindings.append(SandboxBinding(scope={}, profile_name=name, execution_role_arn=arn,
+            profile_digest=canonical_json_digest(profile.model_dump(mode="json", exclude={"scope", "source"}))))
+    monkeypatch.setattr(settings, "sandbox_bindings", bindings)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def setup_registry(tmp_path_factory):
     """Initialize agent registry and ConfigStore for the test module."""
@@ -289,6 +319,7 @@ class TestCreateAgent:
             "max_tokens": 16000,
             "recursion_limit": 500,
             "provider": "bedrock",
+            "model": "test-model",
             "tool_token_limit_before_evict": 2000,
             "context_policy": {
                 "max_input_tokens": 32000,
@@ -694,6 +725,7 @@ class TestUpdateAgent:
                 "max_tokens": 4000,
                 "recursion_limit": 100,
                 "provider": "openai",
+                "model": "test-model",
             },
         )
         response = client.patch(

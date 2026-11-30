@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
 
+from server.app.agent.capability_policy import admit_profile
 from server.app.api.dependencies import get_config_store, get_scope_dep
 from server.app.api.models import (
     SandboxProfileCreate,
@@ -11,7 +12,10 @@ from server.app.api.models import (
     SandboxProfileUpdate,
 )
 from server.app.api.scoping import SessionScope
+from server.app.capability_bindings import CapabilityDeniedError
+from server.app.settings import get_settings
 from server.app.storage.config_models import SandboxProfile
+from server.app.storage.config_registry import ConfigRevisionConflictError
 from server.app.storage.config_store import ConfigStore
 
 router = APIRouter(prefix="/sandbox/profiles", tags=["sandbox"])
@@ -60,7 +64,9 @@ async def register_sandbox_profile(
     scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
 ) -> SandboxProfileResponse:
     """Register or replace a sandbox profile in the current scope."""
-    effective_scope = scope.get_all() or body.scope or {}
+    effective_scope = scope.get_all()
+    if "scope" in body.model_fields_set and body.scope != effective_scope:
+        raise HTTPException(status_code=400, detail="Conflicting configuration scope")
     existing = await config_store.get_sandbox_profile(body.name, effective_scope or None)
     if existing is not None and existing.source == "file":
         raise HTTPException(
@@ -92,8 +98,14 @@ async def register_sandbox_profile(
             extra=body.extra,
         )
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    await config_store.upsert_sandbox_profile(profile)
+        raise HTTPException(status_code=422, detail="Invalid sandbox profile") from exc
+    try:
+        admit_profile(profile, profile.default_execution_role_arn, scope.get_all(), get_settings())
+        await config_store.upsert_sandbox_profile(profile)
+    except CapabilityDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Sandbox binding unavailable") from exc
+    except ConfigRevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail="Configuration ownership conflict") from exc
     return _to_response(profile)
 
 
@@ -120,7 +132,7 @@ async def update_sandbox_profile(
     """Partially update an API-registered sandbox profile."""
     effective_scope = scope.get_all() or None
     existing = await config_store.get_sandbox_profile(name, effective_scope)
-    if existing is None:
+    if existing is None or existing.scope != scope.get_all():
         raise HTTPException(status_code=404, detail=f"Sandbox profile '{name}' not found")
     if existing.source == "file":
         raise HTTPException(
@@ -170,8 +182,14 @@ async def update_sandbox_profile(
             extra=updates.get("extra", existing.extra),
         )
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    await config_store.upsert_sandbox_profile(profile)
+        raise HTTPException(status_code=422, detail="Invalid sandbox profile") from exc
+    try:
+        admit_profile(profile, profile.default_execution_role_arn, scope.get_all(), get_settings())
+        await config_store.upsert_sandbox_profile(profile)
+    except CapabilityDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Sandbox binding unavailable") from exc
+    except ConfigRevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail="Configuration ownership conflict") from exc
     return _to_response(profile)
 
 

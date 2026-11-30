@@ -8,7 +8,7 @@ Design:
 - Protocol (`ConfigRegistry`) defines the async CRUD interface.
 - `SqliteConfigRegistry` implements it using aiosqlite directly (no ORM overhead
   needed for the simple upsert/read patterns here).
-- `PostgresConfigRegistry` implements it using asyncpg.
+- `PostgresConfigRegistry` implements it using a psycopg connection pool.
 - Scope resolution is built into every read: given a scope dict, we walk from
   most-specific to least-specific and return the first matching row. SQL ORDER
   BY scope_depth DESC LIMIT 1.
@@ -27,14 +27,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import aiosqlite
-import psycopg
-from psycopg.rows import dict_row
-from psycopg.types.json import Json
-from psycopg_pool import AsyncConnectionPool
 
 from server.app.agent.definition import AgentDefinition
 from server.app.storage.common import (
@@ -52,6 +51,11 @@ from server.app.storage.config_models import (
     SandboxProfile,
     ToolRegistration,
 )
+
+if TYPE_CHECKING:
+    import psycopg
+    from psycopg.types.json import Jsonb
+    from psycopg_pool import AsyncConnectionPool
 
 logger = logging.getLogger(__name__)
 
@@ -259,9 +263,23 @@ class ConfigRegistry(Protocol):
 # ---------------------------------------------------------------------------
 
 
-def _scope_depth(scope: dict[str, str]) -> int:
-    """Return the specificity of a scope (number of key-value pairs)."""
-    return len(scope)
+def _specific_rows(rows: Any, target: dict[str, str]) -> dict[str, tuple[dict[str, Any], dict[str, str]]]:
+    """Resolve each name after seeing every candidate so an exact row overrides ties."""
+    best: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
+    ambiguous: set[str] = set()
+    for name, raw_scope, raw_definition in rows:
+        scope = _scope_from_json(raw_scope)
+        if not scope.items() <= target.items():
+            continue
+        if name not in best or len(scope) > len(best[name][1]):
+            best[name] = (_definition_from_raw(raw_definition), scope)
+            ambiguous.discard(name)
+        elif len(scope) == len(best[name][1]) and scope != best[name][1]:
+            ambiguous.add(name)
+    if ambiguous:
+        raise ConfigRevisionConflictError("Ambiguous inherited configuration")
+    return best
+
 
 
 def _scope_to_json(scope: dict[str, str] | None) -> str:
@@ -295,7 +313,7 @@ def _definition_from_raw(raw: str | dict[str, Any] | None) -> dict[str, Any]:
     if not raw:
         return {}
     if isinstance(raw, dict):
-        return raw
+        return deepcopy(raw)
     try:
         val = json.loads(raw)
         return val if isinstance(val, dict) else {}
@@ -451,6 +469,16 @@ class SqliteConfigRegistry:
             self._conn.row_factory = aiosqlite.Row
         return self._conn
 
+    @asynccontextmanager
+    async def _write_transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        if not self._schema_initialized:
+            await self.initialize_schema()
+        async with aiosqlite.connect(self._db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            await conn.commit()
+
     async def close(self) -> None:
         """Close the cached connection. Safe to call multiple times."""
         if self._conn is not None:
@@ -473,92 +501,97 @@ class SqliteConfigRegistry:
         def_json = json.dumps(definition, sort_keys=True, separators=(",", ":"))
         digest = canonical_json_digest(definition)
         now = datetime.now(UTC).isoformat()
-        conn = await self._get_conn()
-        cursor = await conn.execute(
-            """
-            SELECT scope, revision
-            FROM config_entities
-            WHERE entity_type=? AND name=? AND scope_key=?
-            """,
-            (entity_type, name, scope_key),
-        )
-        existing = await cursor.fetchone()
-        if existing is not None and _scope_from_json(existing["scope"]) != scope:
-            raise ConfigRevisionConflictError("Canonical scope hash collision")
-        if create_only and existing is not None:
-            raise ConfigRevisionConflictError("Entity already exists at this scope")
-        current_revision = int(existing["revision"]) if existing is not None else None
-        if expected_revision is not None and current_revision != expected_revision:
-            raise ConfigRevisionConflictError(
-                f"Expected revision {expected_revision}, found {current_revision}"
-            )
-        revision = (current_revision or 0) + 1
-        await conn.execute(
-            """
-            INSERT INTO config_entities (
-                entity_type, name, scope, scope_key, definition, revision,
-                definition_digest, source, created_at, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(entity_type, name, scope_key)
-            DO UPDATE SET definition=excluded.definition,
-                          scope=excluded.scope,
-                          revision=excluded.revision,
-                          definition_digest=excluded.definition_digest,
-                          source=excluded.source,
-                          updated_at=excluded.updated_at
-            """,
-            (
-                entity_type,
-                name,
-                scope_json,
-                scope_key,
-                def_json,
-                revision,
-                digest,
-                source,
-                now,
-                now,
-            ),
-        )
-        await self._record_change(conn, entity_type, name, scope, "upsert")
-        await conn.commit()
-        return AgentConfigRecord(
-            name=name,
-            scope=scope,
-            scope_key=scope_key,
-            definition=definition,
-            revision=revision,
-            definition_digest=digest,
-            source="file" if source == "file" else "api",
-        )
-
-    async def _delete_entity(
-        self, entity_type: str, name: str, scope: dict[str, str] | None
-    ) -> bool:
-        exact_scope = scope or {}
-        scope_key = effective_scope_key(exact_scope)
-        conn = await self._get_conn()
-        existing = await (
-            await conn.execute(
+        async with self._write_transaction() as conn:
+            cursor = await conn.execute(
                 """
-                SELECT scope FROM config_entities
+                SELECT scope, revision
+                FROM config_entities
                 WHERE entity_type=? AND name=? AND scope_key=?
                 """,
                 (entity_type, name, scope_key),
             )
-        ).fetchone()
-        if existing is None or _scope_from_json(existing["scope"]) != exact_scope:
-            return False
-        cursor = await conn.execute(
-            "DELETE FROM config_entities WHERE entity_type=? AND name=? AND scope_key=?",
-            (entity_type, name, scope_key),
-        )
-        deleted = bool(cursor.rowcount > 0)
-        if deleted:
-            await self._record_change(conn, entity_type, name, exact_scope, "delete")
-        await conn.commit()
-        return deleted
+            existing = await cursor.fetchone()
+            if existing is not None and _scope_from_json(existing["scope"]) != scope:
+                raise ConfigRevisionConflictError("Canonical scope hash collision")
+            if create_only and existing is not None:
+                raise ConfigRevisionConflictError("Entity already exists at this scope")
+            current_revision = int(existing["revision"]) if existing is not None else None
+            if expected_revision is not None and current_revision != expected_revision:
+                raise ConfigRevisionConflictError(
+                    f"Expected revision {expected_revision}, found {current_revision}"
+                )
+            revision = (current_revision or 0) + 1
+            write = await conn.execute(
+                """
+                INSERT INTO config_entities (
+                    entity_type, name, scope, scope_key, definition, revision,
+                    definition_digest, source, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(entity_type, name, scope_key)
+                DO UPDATE SET definition=excluded.definition,
+                              scope=excluded.scope,
+                              revision=excluded.revision,
+                              definition_digest=excluded.definition_digest,
+                              source=excluded.source,
+                              updated_at=excluded.updated_at
+                WHERE config_entities.entity_type NOT IN ('provider', 'sandbox_profile')
+                   OR config_entities.source <> 'file' OR excluded.source = 'file'
+                """,
+                (
+                    entity_type,
+                    name,
+                    scope_json,
+                    scope_key,
+                    def_json,
+                    revision,
+                    digest,
+                    source,
+                    now,
+                    now,
+                ),
+            )
+            if write.rowcount == 0:
+                raise ConfigRevisionConflictError("Configuration is deployment-managed")
+            await self._record_change(conn, entity_type, name, scope, "upsert")
+            return AgentConfigRecord(
+                name=name,
+                scope=scope,
+                scope_key=scope_key,
+                definition=definition,
+                revision=revision,
+                definition_digest=digest,
+                source="file" if source == "file" else "api",
+            )
+
+    async def _delete_entity(
+        self, entity_type: str, name: str, scope: dict[str, str] | None, *, expected_revision: int | None = None
+    ) -> bool:
+        exact_scope = scope or {}
+        scope_key = effective_scope_key(exact_scope)
+        async with self._write_transaction() as conn:
+            existing = await (
+                await conn.execute(
+                    """
+                    SELECT scope, revision FROM config_entities
+                    WHERE entity_type=? AND name=? AND scope_key=?
+                    """,
+                    (entity_type, name, scope_key),
+                )
+            ).fetchone()
+            if expected_revision is not None and (existing is None or existing["revision"] != expected_revision):
+                raise ConfigRevisionConflictError("Expected revision was not current")
+            if existing is None or _scope_from_json(existing["scope"]) != exact_scope:
+                return False
+            cursor = await conn.execute(
+                """DELETE FROM config_entities WHERE entity_type=? AND name=? AND scope_key=?
+                   AND (entity_type NOT IN ('provider', 'sandbox_profile') OR source <> 'file')""",
+                (entity_type, name, scope_key),
+            )
+            deleted = bool(cursor.rowcount > 0)
+            if deleted:
+                await self._record_change(conn, entity_type, name, exact_scope, "delete")
+            return deleted
 
     async def _get_entity(
         self,
@@ -566,38 +599,8 @@ class SqliteConfigRegistry:
         name: str,
         scope: dict[str, str] | None,
     ) -> dict[str, Any] | None:
-        """Return the most-specific matching row for (entity_type, name, scope).
-
-        Scope resolution: rows with more scope keys win over fewer.
-        """
-        target_scope = scope or {}
-        candidate_keys = inherited_scope_keys(target_scope)
-        placeholders = ",".join("?" for _ in candidate_keys)
-        conn = await self._get_conn()
-        async with conn.execute(
-            f"""
-            SELECT scope, definition
-            FROM config_entities
-            WHERE entity_type=? AND name=? AND scope_key IN ({placeholders})
-            """,
-            (entity_type, name, *candidate_keys),
-        ) as cursor:
-            rows = await cursor.fetchall()
-
-        if not rows:
-            return None
-
-        # Find best-matching row: all row scope keys must match target, pick deepest
-        best: tuple[int, dict[str, Any]] | None = None
-        for row in rows:
-            row_scope = _scope_from_json(row["scope"])
-            # Row scope must be a subset of target scope
-            if all(target_scope.get(k) == v for k, v in row_scope.items()):
-                depth = _scope_depth(row_scope)
-                if best is None or depth > best[0]:
-                    best = (depth, json.loads(row["definition"]))
-
-        return best[1] if best else None
+        match = await self._get_entity_with_scope(entity_type, name, scope)
+        return match[0] if match else None
 
     async def _get_entity_with_scope(
         self,
@@ -620,18 +623,8 @@ class SqliteConfigRegistry:
         ) as cursor:
             rows = await cursor.fetchall()
 
-        if not rows:
-            return None
-
-        best: tuple[int, dict[str, Any], dict[str, str]] | None = None
-        for row in rows:
-            row_scope = _scope_from_json(row["scope"])
-            if all(target_scope.get(k) == v for k, v in row_scope.items()):
-                depth = _scope_depth(row_scope)
-                if best is None or depth > best[0]:
-                    best = (depth, json.loads(row["definition"]), row_scope)
-
-        return (best[1], best[2]) if best else None
+        candidates = ((name, row["scope"], row["definition"]) for row in rows)
+        return _specific_rows(candidates, target_scope).get(name)
 
     async def _list_entities(
         self,
@@ -658,16 +651,8 @@ class SqliteConfigRegistry:
             rows = await cursor.fetchall()
 
         # Group by name, pick best-matching scope
-        best_by_name: dict[str, tuple[int, dict[str, Any]]] = {}
-        for row in rows:
-            row_scope = _scope_from_json(row["scope"])
-            if all(target_scope.get(k) == v for k, v in row_scope.items()):
-                depth = _scope_depth(row_scope)
-                name = row["name"]
-                if name not in best_by_name or depth > best_by_name[name][0]:
-                    best_by_name[name] = (depth, json.loads(row["definition"]))
-
-        return [v[1] for v in best_by_name.values()]
+        candidates = ((row["name"], row["scope"], row["definition"]) for row in rows)
+        return [entry[0] for entry in _specific_rows(candidates, target_scope).values()]
 
     async def _record_change(
         self,
@@ -840,13 +825,7 @@ class SqliteConfigRegistry:
         scope: dict[str, str] | None = None,
         expected_revision: int | None = None,
     ) -> bool:
-        if expected_revision is not None:
-            record = await self.get_agent_record(name, scope)
-            if record is None or record.revision != expected_revision:
-                raise ConfigRevisionConflictError(
-                    f"Expected revision {expected_revision} was not current"
-                )
-        return await self._delete_entity("agent", name, scope)
+        return await self._delete_entity("agent", name, scope, expected_revision=expected_revision)
 
     # ------------------------------------------------------------------
     # Sandbox profile CRUD (SqliteConfigRegistry)
@@ -940,42 +919,41 @@ class SqliteConfigRegistry:
         def_json = json.dumps(definition, sort_keys=True, separators=(",", ":"))
         digest = canonical_json_digest(definition)
         now = datetime.now(UTC).isoformat()
-        conn = await self._get_conn()
-        cursor = await conn.execute(
-            """
-            SELECT id, scope FROM config_entities
-            WHERE entity_type=? AND name=? AND scope_key=?
-            """,
-            (entity_type, name, scope_key),
-        )
-        existing = await cursor.fetchone()
-        if existing:
-            if _scope_from_json(existing["scope"]) != scope:
-                raise ConfigRevisionConflictError("Canonical scope hash collision")
-            return False
-        await conn.execute(
-            """
-            INSERT INTO config_entities (
-                entity_type, name, scope, scope_key, definition, revision,
-                definition_digest, source, created_at, updated_at
+        async with self._write_transaction() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT id, scope FROM config_entities
+                WHERE entity_type=? AND name=? AND scope_key=?
+                """,
+                (entity_type, name, scope_key),
             )
-            VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-            """,
-            (
-                entity_type,
-                name,
-                scope_json,
-                scope_key,
-                def_json,
-                digest,
-                source,
-                now,
-                now,
-            ),
-        )
-        await self._record_change(conn, entity_type, name, scope, "upsert")
-        await conn.commit()
-        return True
+            existing = await cursor.fetchone()
+            if existing:
+                if _scope_from_json(existing["scope"]) != scope:
+                    raise ConfigRevisionConflictError("Canonical scope hash collision")
+                return False
+            await conn.execute(
+                """
+                INSERT INTO config_entities (
+                    entity_type, name, scope, scope_key, definition, revision,
+                    definition_digest, source, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                """,
+                (
+                    entity_type,
+                    name,
+                    scope_json,
+                    scope_key,
+                    def_json,
+                    digest,
+                    source,
+                    now,
+                    now,
+                ),
+            )
+            await self._record_change(conn, entity_type, name, scope, "upsert")
+            return True
 
     # ------------------------------------------------------------------
     # Change log
@@ -1008,12 +986,11 @@ class SqliteConfigRegistry:
         if not change_ids:
             return
         placeholders = ",".join("?" * len(change_ids))
-        conn = await self._get_conn()
-        await conn.execute(
-            f"UPDATE config_changes SET processed=1 WHERE id IN ({placeholders})",
-            change_ids,
-        )
-        await conn.commit()
+        async with self._write_transaction() as conn:
+            await conn.execute(
+                f"UPDATE config_changes SET processed=1 WHERE id IN ({placeholders})",
+                change_ids,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1035,6 +1012,9 @@ class PostgresConfigRegistry:
         self._pool_lock = asyncio.Lock()
 
     async def _get_pool(self) -> AsyncConnectionPool[psycopg.AsyncConnection[dict[str, Any]]]:
+        from psycopg.rows import dict_row
+        from psycopg_pool import AsyncConnectionPool
+
         if self._pool is None:
             async with self._pool_lock:
                 if self._pool is None:
@@ -1057,16 +1037,10 @@ class PostgresConfigRegistry:
             self._pool = None
 
     @staticmethod
-    def _serialize_scope(scope: dict[str, str]) -> Json:
-        return Json(scope)
+    def _jsonb_param(value: dict[str, Any]) -> Jsonb:
+        from psycopg.types.json import Jsonb
 
-    @staticmethod
-    def _serialize_definition(definition: dict[str, Any]) -> Json:
-        return Json(definition)
-
-    @staticmethod
-    def _jsonb_param(value: Json) -> psycopg.types.json.Jsonb:
-        return psycopg.types.json.Jsonb(value.obj)
+        return Jsonb(value)
 
     @staticmethod
     async def _fetch_all(
@@ -1102,8 +1076,8 @@ class PostgresConfigRegistry:
         now = datetime.now(UTC)
         scope_key = effective_scope_key(scope)
         digest = canonical_json_digest(definition)
-        scope_param = self._jsonb_param(self._serialize_scope(scope))
-        definition_param = self._jsonb_param(self._serialize_definition(definition))
+        scope_param = self._jsonb_param(scope)
+        definition_param = self._jsonb_param(definition)
         async with pool.connection() as conn:
             if expected_revision is not None:
                 row = await self._fetch_one(
@@ -1143,6 +1117,8 @@ class PostgresConfigRegistry:
                                   definition_digest=EXCLUDED.definition_digest,
                                   source=EXCLUDED.source,
                                   updated_at=EXCLUDED.updated_at
+                    WHERE config_entities.entity_type NOT IN ('provider', 'sandbox_profile')
+                       OR config_entities.source <> 'file' OR EXCLUDED.source = 'file'
                     """
                 )
                 row = await self._fetch_one(
@@ -1193,12 +1169,13 @@ class PostgresConfigRegistry:
                 """
                 DELETE FROM config_entities
                 WHERE entity_type=%s AND name=%s AND scope_key=%s AND scope=%s
+                  AND (entity_type NOT IN ('provider', 'sandbox_profile') OR source <> 'file')
                 """,
                 (
                     entity_type,
                     name,
                     effective_scope_key(exact_scope),
-                    self._jsonb_param(self._serialize_scope(exact_scope)),
+                    self._jsonb_param(exact_scope),
                 ),
             )
             deleted = result.rowcount is not None and result.rowcount > 0
@@ -1212,31 +1189,8 @@ class PostgresConfigRegistry:
         name: str,
         scope: dict[str, str] | None,
     ) -> dict[str, Any] | None:
-        target_scope = scope or {}
-        candidate_keys = inherited_scope_keys(target_scope)
-        pool = await self._get_pool()
-        async with pool.connection() as conn:
-            rows = await self._fetch_all(
-                conn,
-                """
-                SELECT scope, definition
-                FROM config_entities
-                WHERE entity_type=%s AND name=%s AND scope_key = ANY(%s::text[])
-                """,
-                (entity_type, name, candidate_keys),
-            )
-        if not rows:
-            return None
-
-        best: tuple[int, dict[str, Any]] | None = None
-        for row in rows:
-            row_scope: dict[str, str] = _scope_from_json(row["scope"])
-            if all(target_scope.get(k) == v for k, v in row_scope.items()):
-                depth = len(row_scope)
-                definition: dict[str, Any] = _definition_from_raw(row["definition"])
-                if best is None or depth > best[0]:
-                    best = (depth, definition)
-        return best[1] if best else None
+        match = await self._get_entity_with_scope(entity_type, name, scope)
+        return match[0] if match else None
 
     async def _get_entity_with_scope(
         self,
@@ -1258,18 +1212,8 @@ class PostgresConfigRegistry:
                 """,
                 (entity_type, name, candidate_keys),
             )
-        if not rows:
-            return None
-
-        best: tuple[int, dict[str, Any], dict[str, str]] | None = None
-        for row in rows:
-            row_scope: dict[str, str] = _scope_from_json(row["scope"])
-            if all(target_scope.get(k) == v for k, v in row_scope.items()):
-                depth = len(row_scope)
-                definition: dict[str, Any] = _definition_from_raw(row["definition"])
-                if best is None or depth > best[0]:
-                    best = (depth, definition, row_scope)
-        return (best[1], best[2]) if best else None
+        candidates = ((name, row["scope"], row["definition"]) for row in rows)
+        return _specific_rows(candidates, target_scope).get(name)
 
     async def _list_entities(
         self,
@@ -1289,16 +1233,8 @@ class PostgresConfigRegistry:
                 """,
                 (entity_type, candidate_keys),
             )
-        best_by_name: dict[str, tuple[int, dict[str, Any]]] = {}
-        for row in rows:
-            row_scope: dict[str, str] = _scope_from_json(row["scope"])
-            if all(target_scope.get(k) == v for k, v in row_scope.items()):
-                depth = len(row_scope)
-                name: str = row["name"]
-                definition: dict[str, Any] = _definition_from_raw(row["definition"])
-                if name not in best_by_name or depth > best_by_name[name][0]:
-                    best_by_name[name] = (depth, definition)
-        return [v[1] for v in best_by_name.values()]
+        candidates = ((row["name"], row["scope"], row["definition"]) for row in rows)
+        return [entry[0] for entry in _specific_rows(candidates, target_scope).values()]
 
     async def _record_change(
         self,
@@ -1319,7 +1255,7 @@ class PostgresConfigRegistry:
             (
                 entity_type,
                 name,
-                self._jsonb_param(self._serialize_scope(scope)),
+                self._jsonb_param(scope),
                 effective_scope_key(scope),
                 operation,
                 now,
@@ -1409,7 +1345,7 @@ class PostgresConfigRegistry:
                 (
                     name,
                     scope_key,
-                    self._jsonb_param(self._serialize_scope(exact_scope)),
+                    self._jsonb_param(exact_scope),
                 ),
             )
         if row is None:
@@ -1453,7 +1389,7 @@ class PostgresConfigRegistry:
             """
             params: list[Any] = [
                 effective_scope_key(exact_scope),
-                self._jsonb_param(self._serialize_scope(exact_scope)),
+                self._jsonb_param(exact_scope),
             ]
             if limit is not None:
                 query += " LIMIT %s OFFSET %s"
@@ -1480,7 +1416,7 @@ class PostgresConfigRegistry:
             params: list[Any] = [
                 name,
                 effective_scope_key(exact_scope),
-                self._jsonb_param(self._serialize_scope(exact_scope)),
+                self._jsonb_param(exact_scope),
             ]
             revision_clause = ""
             if expected_revision is not None:
@@ -1603,9 +1539,9 @@ class PostgresConfigRegistry:
                 (
                     entity_type,
                     name,
-                    self._jsonb_param(self._serialize_scope(scope)),
+                    self._jsonb_param(scope),
                     scope_key,
-                    self._jsonb_param(self._serialize_definition(definition)),
+                    self._jsonb_param(definition),
                     digest,
                     source,
                     now,
@@ -1678,54 +1614,30 @@ class MemoryConfigRegistry:
     def _get_entity(
         self, entity_type: str, name: str, scope: dict[str, str] | None
     ) -> dict[str, Any] | None:
-        target = scope or {}
-        best: tuple[int, dict[str, Any]] | None = None
-        for (et, n, s_json), defn in self._store.items():
-            if et != entity_type or n != name:
-                continue
-            row_scope = _scope_from_json(s_json)
-            if all(target.get(k) == v for k, v in row_scope.items()):
-                depth = len(row_scope)
-                if best is None or depth > best[0]:
-                    best = (depth, defn)
-        return best[1] if best else None
+        match = self._get_entity_with_scope(entity_type, name, scope)
+        return match[0] if match else None
 
     def _get_entity_with_scope(
         self, entity_type: str, name: str, scope: dict[str, str] | None
     ) -> tuple[dict[str, Any], dict[str, str]] | None:
         """Return (definition_dict, matched_scope) for the best-matching row."""
-        target = scope or {}
-        best: tuple[int, dict[str, Any], dict[str, str]] | None = None
-        for (et, n, s_json), defn in self._store.items():
-            if et != entity_type or n != name:
-                continue
-            row_scope = _scope_from_json(s_json)
-            if all(target.get(k) == v for k, v in row_scope.items()):
-                depth = len(row_scope)
-                if best is None or depth > best[0]:
-                    best = (depth, defn, row_scope)
-        return (best[1], best[2]) if best else None
+        rows = ((n, raw, v) for (kind, n, raw), v in self._store.items() if kind == entity_type and n == name)
+        return _specific_rows(rows, scope or {}).get(name)
 
     def _list_entities(
         self, entity_type: str, scope: dict[str, str] | None
     ) -> list[dict[str, Any]]:
-        target = scope or {}
-        best_by_name: dict[str, tuple[int, dict[str, Any]]] = {}
-        for (et, name, s_json), defn in self._store.items():
-            if et != entity_type:
-                continue
-            row_scope = _scope_from_json(s_json)
-            if all(target.get(k) == v for k, v in row_scope.items()):
-                depth = len(row_scope)
-                if name not in best_by_name or depth > best_by_name[name][0]:
-                    best_by_name[name] = (depth, defn)
-        return [v[1] for v in best_by_name.values()]
+        rows = ((n, raw, v) for (kind, n, raw), v in self._store.items() if kind == entity_type)
+        return [entry[0] for entry in _specific_rows(rows, scope or {}).values()]
 
     def _upsert(
         self, entity_type: str, name: str, scope: dict[str, str], defn: dict[str, Any], source: str
     ) -> AgentConfigRecord:
         key = self._key(entity_type, name, scope)
         existing = self._records.get(key)
+        if (entity_type in {"provider", "sandbox_profile"} and existing is not None
+                and existing.source == "file" and source != "file"):
+            raise ConfigRevisionConflictError("Configuration is deployment-managed")
         record = AgentConfigRecord(
             name=name,
             scope=scope,
@@ -1743,6 +1655,8 @@ class MemoryConfigRegistry:
     def _delete(self, entity_type: str, name: str, scope: dict[str, str] | None) -> bool:
         key = self._key(entity_type, name, scope or {})
         if key not in self._store:
+            return False
+        if entity_type in {"provider", "sandbox_profile"} and self._records[key].source == "file":
             return False
         del self._store[key]
         self._records.pop(key, None)

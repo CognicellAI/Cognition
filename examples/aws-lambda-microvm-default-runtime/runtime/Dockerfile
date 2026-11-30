@@ -28,7 +28,7 @@ RUN apt-get update \
 # Keep the runtime command server in a fixed location outside the writable
 # workspace. Agent commands run in /workspace by default.
 WORKDIR /opt/cognition-runtime
-COPY server.py .
+COPY server.py workspace_files.py sandbox_process.py ./
 
 # Cognition's sandbox protocol treats this directory as the workspace root.
 # Uploads, downloads, and commands are constrained to this directory unless a

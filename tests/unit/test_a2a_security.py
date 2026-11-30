@@ -115,7 +115,7 @@ async def test_mounted_card_uses_deployment_security_settings() -> None:
     from server.app.protocols.a2a.routes import mount_a2a_routes
 
     app = FastAPI()
-    settings = MagicMock()
+    settings = MagicMock(rate_limit_per_minute=60, rate_limit_burst=10, rate_limit_max_buckets=64)
     settings.scope_keys = []
     settings.scoping_enabled = False
     settings.workspace_path = "/tmp"

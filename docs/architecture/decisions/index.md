@@ -1,7 +1,7 @@
 # Architecture Decision Records
 
 **Status:** Active index  
-**Last updated:** 2026-08-03
+**Last reviewed:** 2026-11-25
 
 Architecture Decision Records (ADRs) capture decisions that should survive the
 implementation that first introduced them. Use an ADR when changing:
@@ -26,13 +26,14 @@ belongs in `ROADMAP.md`.
 | [ADR-0003](0003-agent-owned-capability-revisions.md) | Accepted | Agent definitions own capability selection and publish immutable revisions that runs pin at startup. |
 | [ADR-0004](0004-mcp-transport-authentication-and-builder-authorization.md) | Accepted | MCP transport supports anonymous, standard MCP OAuth, workload token exchange, and environment-backed bearer authentication while builders retain deployment policy and live Agent authorization. |
 | [ADR-0005](0005-durable-state-placement-and-backend-composition.md) | Accepted | Database manifests and S3-compatible bodies form the recommended distributed topology; builders may select local backends without an environment classifier. |
+| [ADR-0006](0006-runtime-admission-and-execution-ownership.md) | Proposed | Deployment grants, transactional lifecycle admission and worker-owned execution on the hardening branch. |
 
 Use [the ADR template](0000-template.md) and assign the next four-digit number.
 Files use `NNNN-short-decision-title.md`.
 
 ## Lifecycle
 
-1. **Proposed:** The trade-off and migration are under review.
+1. **Proposed:** The trade-off and any migration are under review.
 2. **Accepted:** The decision governs implementation.
 3. **Superseded:** A newer ADR explicitly replaces it.
 4. **Rejected:** The option was considered and deliberately not selected.

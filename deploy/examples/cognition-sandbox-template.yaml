@@ -3,8 +3,8 @@
 #
 # Prerequisites:
 # 1. Install agent-sandbox controller + extensions
-#    kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.3.10/manifest.yaml
-#    kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.3.10/extensions.yaml
+#    kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.4.6/manifest.yaml
+#    kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.4.6/extensions.yaml
 # 2. Deploy the sandbox-router (see agent-sandbox docs)
 # 3. Build and push the cognition-sandbox image
 #    docker build -f Dockerfile.sandbox -t cognition-sandbox:latest .
@@ -12,7 +12,7 @@
 # 4. Apply this template
 #    kubectl apply -f cognition-sandbox-template.yaml
 
-apiVersion: agents.x-k8s.io/v1alpha1
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
 kind: SandboxTemplate
 metadata:
   name: cognition-sandbox
@@ -20,7 +20,13 @@ metadata:
     app.kubernetes.io/part-of: cognition
 spec:
   podTemplate:
+    metadata:
+      labels:
+        cognition.io/sandbox: "true"
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 1000
       containers:
       - name: sandbox
         image: cognition-sandbox:latest

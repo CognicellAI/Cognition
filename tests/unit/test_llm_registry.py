@@ -154,7 +154,10 @@ class TestBedrockCredentialResolution:
                 role_arn=None,  # role_arn comes from settings.bedrock_role_arn
             )
 
-        mock_boto3_client.assert_called_once_with("sts", region_name=settings.aws_region)
+        mock_boto3_client.assert_called_once()
+        assert mock_boto3_client.call_args.args == ("sts",)
+        assert mock_boto3_client.call_args.kwargs["region_name"] == settings.aws_region
+        assert mock_boto3_client.call_args.kwargs["config"].ignore_configured_endpoint_urls
         mock_sts.assume_role.assert_called_once_with(
             RoleArn="arn:aws:iam::123456789012:role/CognitionBedrockRole",
             RoleSessionName="cognition-bedrock-session",

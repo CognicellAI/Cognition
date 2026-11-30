@@ -12,7 +12,6 @@ import hashlib
 import json
 import logging
 import random
-import shlex
 import threading
 import time
 import uuid
@@ -22,9 +21,15 @@ from typing import Any, Literal
 
 import httpx
 from deepagents.backends.protocol import (
+    EditResult,
     ExecuteResponse,
     FileDownloadResponse,
     FileUploadResponse,
+    GlobResult,
+    GrepResult,
+    LsResult,
+    ReadResult,
+    WriteResult,
 )
 from deepagents.backends.sandbox import BaseSandbox
 
@@ -394,7 +399,7 @@ class LambdaMicroVmSandbox(BaseSandbox):
             if self._auth_headers is None:
                 raise RuntimeError("Lambda MicroVM auth token is not available")
             if self._http_client is None:
-                self._http_client = httpx.Client()
+                self._http_client = httpx.Client(trust_env=False, follow_redirects=False)
             if max_response_bytes is not None:
                 with self._http_client.stream(
                     method, self._runtime_url(path), headers=self._auth_headers,
@@ -646,8 +651,10 @@ class LambdaMicroVmSandbox(BaseSandbox):
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """Execute a shell command through the MicroVM command server."""
+        effective_timeout = DEFAULT_COMMAND_TIMEOUT_SECONDS if timeout is None else timeout
+        if not 0 < effective_timeout <= 3600:
+            raise ValueError("Invalid command timeout")
         self._ensure_microvm()
-        effective_timeout = timeout or DEFAULT_COMMAND_TIMEOUT_SECONDS
         try:
             data = self._runtime_request(
                 "POST",
@@ -675,16 +682,25 @@ class LambdaMicroVmSandbox(BaseSandbox):
                     exit_code=-1,
                     truncated=False,
                 )
-            logger.error("Lambda MicroVM execute failed", exc_info=True)
-            return ExecuteResponse(output=f"Error: {e}", exit_code=-1, truncated=False)
+            if isinstance(e, httpx.TimeoutException):
+                self.terminate()
+                if self._teardown_status != "complete":
+                    raise RuntimeError("Command outcome unknown, sandbox teardown pending") from None
+                return ExecuteResponse(output="Sandbox retired after command transport timeout", exit_code=124, truncated=False)
+            logger.warning("Lambda MicroVM command unavailable", extra={"error_type": type(e).__name__})
+            return ExecuteResponse(output="Command outcome unavailable", exit_code=-1, truncated=False)
 
+        if data.get("timed_out"):
+            self.terminate()
+            if self._teardown_status != "complete":
+                raise RuntimeError("Command deadline exceeded, sandbox teardown pending")
         stdout = str(data.get("stdout") or "")
         stderr = str(data.get("stderr") or "")
         output = _response_text(stdout, stderr)
         return ExecuteResponse(
             output=output,
             exit_code=int(data.get("exit_code", -1)),
-            truncated="[truncated]" in output,
+            truncated=bool(data.get("truncated")) or "[truncated]" in output,
         )
 
     def _workspace_upload_path(self, file_path: str) -> str | None:
@@ -698,16 +714,28 @@ class LambdaMicroVmSandbox(BaseSandbox):
             return file_path.removeprefix(prefix)
         return None
 
-    def _upload_via_execute(self, file_path: str, content: bytes) -> FileUploadResponse:
-        encoded = base64.b64encode(content).decode("ascii")
-        quoted_path = shlex.quote(file_path)
-        quoted_content = shlex.quote(encoded)
-        result = self.execute(
-            f"mkdir -p $(dirname {quoted_path}) && printf %s {quoted_content} | base64 -d > {quoted_path}"
-        )
-        if result.exit_code == 0:
-            return FileUploadResponse(path=file_path)
-        return FileUploadResponse(path=file_path, error="permission_denied")
+    def _files(self, op: str, path: str | None, **params: Any) -> dict[str, Any]:
+        self._ensure_microvm()
+        return self._runtime_request("POST", "/workspace/files", json_body={"op": op, "path": path, **params},
+                                     timeout=60, max_response_bytes=16 * 1024 * 1024)
+
+    def ls(self, path: str) -> LsResult:
+        return LsResult(**self._files("ls", path))
+
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+        return ReadResult(**self._files("read", file_path, offset=offset, limit=limit))
+
+    def write(self, file_path: str, content: str) -> WriteResult:
+        return WriteResult(**self._files("write", file_path, content=content))
+
+    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
+        return EditResult(**self._files("edit", file_path, old=old_string, new=new_string, replace_all=replace_all))
+
+    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        return GlobResult(**self._files("glob", path, pattern=pattern))
+
+    def grep(self, pattern: str, path: str | None = None, glob: str | None = None, *, max_count: int | None = None) -> GrepResult:
+        return GrepResult(**self._files("grep", path, pattern=pattern, glob=glob, max_count=max_count))
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         """Upload files to the MicroVM runtime."""
@@ -715,8 +743,8 @@ class LambdaMicroVmSandbox(BaseSandbox):
         results: list[FileUploadResponse] = []
         for file_path, content in files:
             runtime_path = self._workspace_upload_path(file_path)
-            if runtime_path is None:
-                results.append(self._upload_via_execute(file_path, content))
+            if runtime_path is None or len(content) > 8 * 1024 * 1024:
+                results.append(FileUploadResponse(path=file_path, error="invalid_path"))
                 continue
 
             try:
@@ -740,16 +768,6 @@ class LambdaMicroVmSandbox(BaseSandbox):
                 logger.warning("Lambda MicroVM upload failed path=%s", file_path, exc_info=True)
                 results.append(FileUploadResponse(path=file_path, error="invalid_path"))
         return results
-
-    def _download_via_execute(self, file_path: str) -> FileDownloadResponse:
-        result = self.execute(f"base64 {shlex.quote(file_path)}")
-        if result.exit_code != 0 or not result.output.strip():
-            return FileDownloadResponse(path=file_path, error="file_not_found")
-        try:
-            content = base64.b64decode(result.output.strip())
-        except Exception:
-            return FileDownloadResponse(path=file_path, error="invalid_path")
-        return FileDownloadResponse(path=file_path, content=content)
 
     def download_file_bounded(self, path: str, max_bytes: int) -> bytes:
         """Read a publication file using the runtime's bounded, no-symlink route."""
@@ -778,17 +796,11 @@ class LambdaMicroVmSandbox(BaseSandbox):
         for file_path in paths:
             runtime_path = self._workspace_upload_path(file_path)
             if runtime_path is None:
-                results.append(self._download_via_execute(file_path))
+                results.append(FileDownloadResponse(path=file_path, error="invalid_path"))
                 continue
 
             try:
-                data = self._runtime_request(
-                    "POST",
-                    "/download",
-                    json_body={"path": runtime_path},
-                    timeout=60,
-                )
-                raw = base64.b64decode(str(data.get("content_base64") or ""))
+                raw = self.download_file_bounded(file_path, 8 * 1024 * 1024)
                 results.append(FileDownloadResponse(path=file_path, content=raw))
             except httpx.HTTPStatusError as e:
                 try:

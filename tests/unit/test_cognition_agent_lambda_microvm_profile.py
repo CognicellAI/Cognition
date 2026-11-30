@@ -20,10 +20,18 @@ EXPLICIT_ROLE_ARN = "arn:aws:iam::123456789012:role/explicit-agent-runtime"
 
 
 def _settings(tmp_path: Path) -> Settings:
+    from server.app.storage.common import canonical_json_digest
+
+    digests = [canonical_json_digest(_profile().model_copy(update={"runtime_initialization_required": required})
+        .model_dump(mode="json", exclude={"scope", "source"})) for required in (False, True)]
     return Settings.model_validate(
         {
             "workspace_path": tmp_path,
             "sandbox_backend": "aws_lambda_microvm",
+            "sandbox_bindings": [
+                {"scope": {}, "profile_name": "lambda-default", "profile_digest": digest, "execution_role_arn": role}
+                for digest in digests for role in (DEFAULT_ROLE_ARN, EXPLICIT_ROLE_ARN, "arn:aws:iam::123456789012:role/changed")
+            ],
             "aws_lambda_microvm_default_profile": "lambda-default",
         }
     )

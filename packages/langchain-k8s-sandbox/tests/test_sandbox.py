@@ -49,11 +49,9 @@ class TestK8sSandboxEnsureSandbox:
     @patch("langchain_k8s_sandbox.sandbox.K8sSandbox._ensure_sandbox")
     def test_execute_calls_ensure_sandbox(self, mock_ensure: MagicMock) -> None:
         mock_sandbox = MagicMock()
-        mock_result = MagicMock()
-        mock_result.stdout = "hello"
-        mock_result.stderr = ""
-        mock_result.exit_code = 0
-        mock_sandbox.commands.run.return_value = mock_result
+        mock_sandbox.connector.send_request.return_value.json.return_value = {
+            "stdout": "hello", "stderr": "", "exit_code": 0
+        }
         mock_ensure.return_value = mock_sandbox
 
         sb = K8sSandbox()
@@ -71,40 +69,24 @@ class TestK8sSandboxEnsureSandbox:
             sb._ensure_sandbox()
 
     def test_ensure_sandbox_creates_sandbox_once(self) -> None:
-        mock_sandbox_obj = MagicMock()
-        mock_sandbox_obj.name = "test-sandbox-123"
-
-        mock_client = MagicMock()
-        mock_client.create_sandbox.return_value = mock_sandbox_obj
-
-        with patch("langchain_k8s_sandbox.sandbox.K8sSandbox._ensure_sandbox"):
-            pass
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "k8s_agent_sandbox": MagicMock(SandboxClient=MagicMock(return_value=mock_client)),
-                "k8s_agent_sandbox.models": MagicMock(
-                    SandboxDirectConnectionConfig=MagicMock(return_value=MagicMock())
-                ),
-            },
-        ):
-            sb = K8sSandbox(template="test-tpl", namespace="test-ns", labels={"k": "v"}, ttl=600)
-
-            with patch.object(sb, "_ensure_sandbox", return_value=mock_sandbox_obj):
-                sb._ensure_sandbox()
-                sb._ensure_sandbox()
+        sdk = pytest.importorskip("k8s_agent_sandbox")
+        with patch.object(sdk, "SandboxClient", autospec=True) as client_type:
+            client = client_type.return_value
+            sandbox = K8sSandbox(template="test-tpl", namespace="test-ns", labels={"k": "v"})
+            assert sandbox._ensure_sandbox() is client.create_sandbox.return_value
+            assert sandbox._ensure_sandbox() is client.create_sandbox.return_value
+            client.create_sandbox.assert_called_once_with(
+                template="test-tpl", namespace="test-ns", labels={"k": "v"}
+            )
 
 
 class TestK8sSandboxExecute:
     def test_execute_success(self) -> None:
         sb = K8sSandbox()
         mock_sandbox = MagicMock()
-        mock_result = MagicMock()
-        mock_result.stdout = "hello world"
-        mock_result.stderr = ""
-        mock_result.exit_code = 0
-        mock_sandbox.commands.run.return_value = mock_result
+        mock_sandbox.connector.send_request.return_value.json.return_value = {
+            "stdout": "hello world", "stderr": "", "exit_code": 0
+        }
 
         sb._sandbox = mock_sandbox
 
@@ -116,11 +98,9 @@ class TestK8sSandboxExecute:
     def test_execute_with_stderr(self) -> None:
         sb = K8sSandbox()
         mock_sandbox = MagicMock()
-        mock_result = MagicMock()
-        mock_result.stdout = "out"
-        mock_result.stderr = "err"
-        mock_result.exit_code = 1
-        mock_sandbox.commands.run.return_value = mock_result
+        mock_sandbox.connector.send_request.return_value.json.return_value = {
+            "stdout": "out", "stderr": "err", "exit_code": 1
+        }
 
         sb._sandbox = mock_sandbox
 
@@ -129,30 +109,25 @@ class TestK8sSandboxExecute:
         assert "err" in result.output
         assert result.exit_code == 1
 
-    def test_execute_exception_returns_error(self) -> None:
+    def test_lost_command_result_retires_sandbox(self) -> None:
         sb = K8sSandbox()
-        mock_sandbox = MagicMock()
-        mock_sandbox.commands.run.side_effect = ConnectionError("sandbox unreachable")
-
-        sb._sandbox = mock_sandbox
-
-        result = sb.execute("echo hello")
-        assert "Error:" in result.output
-        assert result.exit_code == -1
+        sb._sandbox = MagicMock()
+        sb._sandbox.connector.send_request.side_effect = ConnectionError("sandbox unreachable")
+        with patch.object(sb, "terminate") as terminate, pytest.raises(RuntimeError, match="outcome unavailable"):
+            sb.execute("echo hello")
+        terminate.assert_called_once()
 
     def test_execute_timeout_forwarded(self) -> None:
         sb = K8sSandbox()
         mock_sandbox = MagicMock()
-        mock_result = MagicMock()
-        mock_result.stdout = "ok"
-        mock_result.stderr = ""
-        mock_result.exit_code = 0
-        mock_sandbox.commands.run.return_value = mock_result
+        mock_sandbox.connector.send_request.return_value.json.return_value = {
+            "stdout": "ok", "stderr": "", "exit_code": 0
+        }
 
         sb._sandbox = mock_sandbox
 
         sb.execute("long-command", timeout=120)
-        mock_sandbox.commands.run.assert_called_once_with("sh -c long-command", timeout=120)
+        mock_sandbox.connector.send_request.assert_called_once_with("POST", "execute", json={"command": "long-command", "timeout": 120}, timeout=125)
 
 
 class TestK8sSandboxTerminate:
@@ -240,68 +215,28 @@ class TestK8sSandboxTerminate:
         assert sb.runtime_metadata["teardown_status"] == "pending"
 
 class TestK8sSandboxUploadDownload:
-    def test_upload_files_success(self) -> None:
+    def test_upload_preserves_nested_filename_and_bytes(self) -> None:
         sb = K8sSandbox()
-        mock_sandbox = MagicMock()
-        mock_result = MagicMock()
-        mock_result.stdout = ""
-        mock_result.stderr = ""
-        mock_result.exit_code = 0
-        mock_sandbox.commands.run.return_value = mock_result
+        sb._sandbox = MagicMock()
+        result = sb.upload_files([("notes/file.txt", b"hello")])[0]
+        assert result.error is None
+        sb._sandbox.connector.send_request.assert_called_once_with(
+            "POST", "upload", files={"file": ("notes/file.txt", b"hello")}, timeout=60
+        )
 
-        sb._sandbox = mock_sandbox
-
-        results = sb.upload_files([("/tmp/test.py", b"print('hello')")])
-        assert len(results) == 1
-        assert results[0].path == "/tmp/test.py"
-        assert results[0].error is None
-
-    def test_upload_files_failure(self) -> None:
+    def test_upload_reports_transport_failure(self) -> None:
         sb = K8sSandbox()
-        mock_sandbox = MagicMock()
-        mock_result = MagicMock()
-        mock_result.stdout = ""
-        mock_result.stderr = "permission denied"
-        mock_result.exit_code = 1
-        mock_sandbox.commands.run.return_value = mock_result
+        sb._sandbox = MagicMock()
+        sb._sandbox.connector.send_request.side_effect = OSError()
+        assert sb.upload_files([("file", b"hello")])[0].error == "invalid_path"
 
-        sb._sandbox = mock_sandbox
-
-        results = sb.upload_files([("/root/secret.py", b"secret")])
-        assert len(results) == 1
-        assert results[0].error is not None
-
-    def test_download_files_success(self) -> None:
+    def test_download_preserves_bytes_and_reports_missing_files(self) -> None:
         sb = K8sSandbox()
-        mock_sandbox = MagicMock()
-        import base64
-
-        mock_result = MagicMock()
-        mock_result.stdout = base64.b64encode(b"file content").decode()
-        mock_result.stderr = ""
-        mock_result.exit_code = 0
-        mock_sandbox.commands.run.return_value = mock_result
-
-        sb._sandbox = mock_sandbox
-
-        results = sb.download_files(["/workspace/main.py"])
-        assert len(results) == 1
-        assert results[0].content == b"file content"
-
-    def test_download_files_not_found(self) -> None:
-        sb = K8sSandbox()
-        mock_sandbox = MagicMock()
-        mock_result = MagicMock()
-        mock_result.stdout = ""
-        mock_result.stderr = "No such file"
-        mock_result.exit_code = 1
-        mock_sandbox.commands.run.return_value = mock_result
-
-        sb._sandbox = mock_sandbox
-
-        results = sb.download_files(["/nonexistent.py"])
-        assert len(results) == 1
-        assert results[0].error == "file_not_found"
+        sb._sandbox = MagicMock()
+        sb._sandbox.files.read.side_effect = [b"content", FileNotFoundError()]
+        found, missing = sb.download_files(["file", "missing"])
+        assert found.content == b"content"
+        assert missing.error == "file_not_found"
 
 
 class TestK8sResourceObservation:
