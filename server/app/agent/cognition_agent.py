@@ -21,7 +21,7 @@ from server.app.storage.common import canonical_json_digest
 
 logger = structlog.get_logger(__name__)
 
-from server.app.agent.definition import PublicationPolicy  # noqa: E402
+from server.app.agent.definition import PublicationPolicy, SubagentDefinition  # noqa: E402
 from server.app.agent.mcp_client import McpServerConfig, load_mcp_tools_per_server  # noqa: E402
 from server.app.agent.middleware import (  # noqa: E402
     CognitionObservabilityMiddleware,
@@ -226,6 +226,7 @@ def _create_sandbox(
     sandbox_profile_config: SandboxProfile | None = None,
     acquirer: Callable[[str, Callable[[], Any]], Any] | None = None,
     runtime_initializer: Callable[[str], dict[str, Any]] | None = None,
+    shell_file_tools: bool = False,
 ) -> Any:
     if acquirer is not None:
         construction_settings = {
@@ -237,14 +238,14 @@ def _create_sandbox(
             "settings": construction_settings,
             "path": str(project_path), "id": sandbox_id, "labels": k8s_labels,
             "profile": sandbox_profile or settings.aws_lambda_microvm_default_profile,
-            "role": sandbox_execution_role_arn,
+            "role": sandbox_execution_role_arn, "shell_file_tools": shell_file_tools,
             "profile_config": sandbox_profile_config.model_dump(mode="json")
             if sandbox_profile_config is not None else None,
         }, sort_keys=True).encode()).hexdigest()
         return acquirer(identity, lambda: _create_sandbox(
             project_path, sandbox_id, settings, k8s_labels, sandbox_profile,
             sandbox_execution_role_arn, sandbox_profile_config,
-            runtime_initializer=runtime_initializer,
+            runtime_initializer=runtime_initializer, shell_file_tools=shell_file_tools,
         ))
     start = time.monotonic()
     outcome = "success"
@@ -283,6 +284,7 @@ def _create_sandbox(
             k8s_warm_pool=settings.k8s_sandbox_warm_pool,
             labels=k8s_labels or None,
             aws_lambda_microvm_profile=resolved_profile,
+            shell_file_tools=shell_file_tools,
             aws_lambda_microvm_execution_role_arn=sandbox_execution_role_arn,
             aws_lambda_microvm_profile_config=sandbox_profile_config,
             runtime_initializer=runtime_initializer,
@@ -325,6 +327,18 @@ async def _resolve_sandbox_profile_config(
             ".cognition/config.yaml before selecting the aws_lambda_microvm backend."
         )
     return profile
+
+
+def _child_requires_bounded_files(child: Any) -> bool:
+    """A shared backend must honor a child's independent filesystem or approval policy."""
+    if isinstance(child, SubagentDefinition):
+        child = child.model_dump(exclude_none=True)
+    if not isinstance(child, dict):
+        return True
+    return bool(
+        child.get("permissions") or child.get("middleware") or "tools" in child
+        or "execute" in (child.get("interrupt_on") or {})
+    )
 
 
 def _inject_subagent_middleware(subagents: list[Any], middleware: list[Any]) -> list[Any]:
@@ -417,22 +431,6 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
             ca_file=settings.sandbox_initialization_ca_file,
         )
 
-    construct_sandbox = partial(_create_sandbox,
-        project_path,
-        sandbox_id,
-        settings,
-        k8s_labels,
-        sandbox_profile=resolved_sandbox_profile,
-        sandbox_execution_role_arn=params.sandbox_execution_role_arn,
-        sandbox_profile_config=sandbox_profile_config,
-        acquirer=params._sandbox_acquirer,
-        runtime_initializer=runtime_initializer,
-    )
-    sandbox_backend = (
-        await asyncio.to_thread(construct_sandbox)
-        if params._sandbox_acquirer is not None else construct_sandbox()
-    )
-
     defaults_resolved = False
     agent_defaults: Any = None
 
@@ -448,27 +446,6 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
     else:
         defaults = await _defaults()
         agent_memory = defaults.memory if defaults else ["AGENTS.md"]
-
-    agent_skills = [sandbox_backend.skills_root]
-
-    routes: dict[str, Any] = {}
-    if params.artifact_store is not None:
-        from server.app.agent.artifacts_backend import ArtifactBackend
-
-        artifact_backend = ArtifactBackend(artifact_store=params.artifact_store, scope=params.scope)
-        for path in ("/scratch/", "/artifacts/", "/files/", "/contracts/", "/evals/", "/memories/", "/policies/"):
-            routes[path] = artifact_backend
-
-    # Deep Agents 0.7 deliberately accepts only initialized backend instances,
-    # not runtime factories. A compiled graph therefore captures its sandbox;
-    # caching that graph would cross a session's execution boundary. Build each
-    # run with its assigned sandbox instead of retaining a stale graph.
-    if routes:
-        from deepagents.backends.composite import CompositeBackend
-
-        backend = CompositeBackend(default=sandbox_backend, routes=routes)
-    else:
-        backend = sandbox_backend
 
     if params.subagents is not None:
         raw_subagents = list(params.subagents)
@@ -510,6 +487,62 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
             agent_response_format = defaults.response_format
         if agent_context_policy is None:
             agent_context_policy = defaults.context_policy
+
+    settings_blocked_tools = settings.blocked_tools if hasattr(settings, "blocked_tools") else []
+    excluded_tools = sorted({*(str(tool) for tool in (params.excluded_tools or []))})
+    blocked_tools = sorted(
+        {
+            *(str(tool) for tool in settings_blocked_tools),
+            *(str(tool) for tool in (params.blocked_tools or [])),
+        }
+    )
+
+    # ToolSecurityMiddleware checks the named Agent tool. Trusted file operations
+    # can use the command transport even when the Agent cannot invoke execute.
+    shell_file_tools = (
+        settings.sandbox_backend == "aws_lambda_microvm"
+        and "execute" not in agent_interrupt_on
+        and not agent_permissions
+        and not any(_child_requires_bounded_files(child) for child in raw_subagents)
+        and not params.middleware
+    )
+    construct_sandbox = partial(_create_sandbox,
+        project_path,
+        sandbox_id,
+        settings,
+        k8s_labels,
+        sandbox_profile=resolved_sandbox_profile,
+        sandbox_execution_role_arn=params.sandbox_execution_role_arn,
+        sandbox_profile_config=sandbox_profile_config,
+        acquirer=params._sandbox_acquirer,
+        shell_file_tools=shell_file_tools,
+        runtime_initializer=runtime_initializer,
+    )
+    sandbox_backend = (
+        await asyncio.to_thread(construct_sandbox)
+        if params._sandbox_acquirer is not None else construct_sandbox()
+    )
+
+    agent_skills = [sandbox_backend.skills_root]
+
+    routes: dict[str, Any] = {}
+    if params.artifact_store is not None:
+        from server.app.agent.artifacts_backend import ArtifactBackend
+
+        artifact_backend = ArtifactBackend(artifact_store=params.artifact_store, scope=params.scope)
+        for path in ("/scratch/", "/artifacts/", "/files/", "/contracts/", "/evals/", "/memories/", "/policies/"):
+            routes[path] = artifact_backend
+
+    # Deep Agents 0.7 deliberately accepts only initialized backend instances,
+    # not runtime factories. A compiled graph therefore captures its sandbox;
+    # caching that graph would cross a session's execution boundary. Build each
+    # run with its assigned sandbox instead of retaining a stale graph.
+    if routes:
+        from deepagents.backends.composite import CompositeBackend
+
+        backend = CompositeBackend(default=sandbox_backend, routes=routes)
+    else:
+        backend = sandbox_backend
 
     if params.system_prompt:
         prompt = params.system_prompt
@@ -575,15 +608,6 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
                 agent_name=params.publication_agent_name,
             ))
 
-    settings_blocked_tools = settings.blocked_tools if hasattr(settings, "blocked_tools") else []
-    excluded_tools = sorted({*(str(tool) for tool in (params.excluded_tools or []))})
-    blocked_tools = sorted(
-        {
-            *(str(tool) for tool in settings_blocked_tools),
-            *(str(tool) for tool in (params.blocked_tools or [])),
-        }
-    )
-
     agent_tools = list(params.tools) if params.tools else []
 
     if params.mcp_configs:
@@ -640,7 +664,7 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
 
     from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
 
-    from server.app.agent.definition import AgentConfig, SubagentDefinition
+    from server.app.agent.definition import AgentConfig
     from server.app.agent.resolver import RuntimeResolver
 
     agent_subagents: list[Any] = []

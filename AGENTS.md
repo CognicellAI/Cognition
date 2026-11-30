@@ -98,6 +98,10 @@ cognition/
 ### Extending Cognition
 Cognition is designed to be highly pluggable using native `deepagents` extension points. Deep Agents is the higher-level abstraction that Cognition is built on — it wraps LangGraph and provides its own primitives (tools, middleware, skills, subagents, memory, sandbox backends). We should prefer Deep Agents' API surface over reaching down to raw LangGraph.
 
+#### Sandbox as Tool
+
+Follow LangChain’s **Sandbox as Tool** pattern. Run the Agent loop in Cognition and bind Deep Agents to the assigned sandbox through a backend. Use the native Deep Agents sandbox tools, including `read_file`, `write_file`, `edit_file`, and `execute`, without overriding or reimplementing them. Put provider-specific command execution and file transfer in the backend. Enforce Agent tool permissions at the named tool boundary so blocking a direct `execute` call still permits authorized file tools. [Deep Agents sandboxes](https://docs.langchain.com/oss/python/deepagents/sandboxes) · [LangChain’s Sandbox as Tool pattern](https://www.langchain.com/blog/the-two-patterns-by-which-agents-connect-sandboxes#pattern-2-sandbox-as-tool-2)
+
 #### Tool Capability
 1. Prefer Agent-owned MCP servers for builder-managed external tools.
 2. Use skills for reusable procedures and sandbox-backed scripts.

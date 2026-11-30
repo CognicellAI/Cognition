@@ -163,3 +163,34 @@ async def test_required_initializer_reaches_sdk_with_exact_scope(tmp_path):
     with patch("langchain_aws_lambda_microvms.LambdaMicroVmSandbox") as sdk:
         result.sandbox_backend.execute("true")
         assert sdk.call_args.kwargs["runtime_initializer"] is bind.return_value
+
+
+@pytest.mark.parametrize("policy, inherited", [
+    ({}, True),
+    ({"blocked_tools": ["execute"]}, True),
+    ({"excluded_tools": ["execute"]}, True),
+    ({"interrupt_on": {"execute": True}}, False),
+    ({"permissions": [{"operations": ["write"], "paths": ["/data/**"], "mode": "deny"}]}, False),
+    ({"subagents": [{"name": "coder", "system_prompt": "Use the workspace."}]}, True),
+    ({"subagents": [{"name": "reader", "system_prompt": "Read files.",
+                     "config": {"blocked_tools": ["execute"]}}]}, True),
+])
+async def test_microvm_graph_selects_file_transport(tmp_path, policy, inherited):
+    store = DefaultConfigStore(MemoryConfigRegistry(), workspace_path=tmp_path)
+    await store.upsert_sandbox_profile(_profile())
+    with patch("server.app.agent.cognition_agent.create_deep_agent", return_value=MagicMock()):
+        result = await create_cognition_agent(CognitionAgentParams(
+            project_path=tmp_path, model=MagicMock(), settings=_settings(tmp_path),
+            config_store=store, **policy,
+        ))
+    backend = result.sandbox_backend
+    with patch.object(backend, "_get_backend") as sdk:
+        target, path = backend._file_target("/src/main.py")
+    if inherited:
+        from deepagents.backends.sandbox import BaseSandbox
+        assert isinstance(target, BaseSandbox)
+        assert path == "/workspace/src/main.py"
+        sdk.assert_not_called()
+    else:
+        assert target is sdk.return_value
+        assert path == "/src/main.py"
