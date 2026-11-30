@@ -9,6 +9,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.1] — 2026-11-30
+
+### Added
+
+- Operators can configure an OpenAI-compatible model gateway with a fixed origin and path segments derived from authenticated scope keys. One provider ID can serve multiple scoped endpoints. Provider registration, probes and pinned run admission check the resolved destination against the deployment binding. See [scoped gateway configuration](docs/guides/deployment.md#model-gateways-with-scoped-paths).
+
+### Upgrade notes
+
+- Existing fixed endpoint bindings continue to work. When switching an existing gateway path to a template, reconcile the stored provider URLs and review pinned run findings from `cognition config-preflight` before resuming affected work. Cognition 0.17.1 uses schema 011.
+
 ## [0.17.0] — 2026-11-30
 
 ### Added
