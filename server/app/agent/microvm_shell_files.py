@@ -14,24 +14,6 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
-# /upload accepts bounded workspace paths. Install the transferred bytes as the
-# command user, with exclusive creation for concurrent write_file calls. The
-# destination may also be a guest /tmp path supplied by BaseSandbox.edit().
-_INSTALL = """import os, shutil, sys
-src, dst = sys.argv[1:]
-try:
-    with open(src, 'rb') as source:
-        os.umask(0o077)
-        try:
-            dest = open(dst, 'xb')
-        except FileExistsError:
-            sys.exit(17)
-        with dest:
-            shutil.copyfileobj(source, dest)
-finally:
-    os.unlink(src)
-"""
-
 
 class MicroVmShellFiles(BaseSandbox):
     """Bind upstream filesystem operations to one already-owned MicroVM."""
@@ -54,7 +36,20 @@ class MicroVmShellFiles(BaseSandbox):
         return self.sandbox.id
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        return self.sandbox.execute(command, timeout=timeout)
+        # Inline Deep Agents edit scripts expand their text as base64. Use the
+        # transfer channel when JSON/shell framing could exceed a guest's 64 KiB limit.
+        if len(command.encode()) <= 32 * 1024:
+            return self.sandbox.execute(command, timeout=timeout)
+        script, = self.sandbox.upload_files([(self._transfer_path(), command.encode())])
+        if script.error:
+            return ExecuteResponse(output="Could not transfer sandbox command", exit_code=-1)
+        path = shlex.quote(script.path)
+        return self.sandbox.execute(
+            f'sh {path}; status=$?; rm -f -- {path}; exit "$status"', timeout=timeout
+        )
+
+    def _transfer_path(self) -> str:
+        return str(self.root / f".upload-{uuid.uuid4().hex}")
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         return self.sandbox.download_files(paths)
@@ -62,14 +57,15 @@ class MicroVmShellFiles(BaseSandbox):
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         results = []
         for path, data in files:
-            staged = str(self.root / f".upload-{uuid.uuid4().hex}")
+            staged = self._transfer_path()
             transferred, = self.sandbox.upload_files([(staged, data)])
             error = transferred.error
             if error is None:
-                result = self.execute(shlex.join(["python3", "-c", _INSTALL, staged, path]))
-                if result.exit_code == 17:
-                    error = "File already exists. Use edit_file to modify it."
-                elif result.exit_code != 0:
+                # Install as the guest user. mv replaces a workspace file atomically
+                # and also handles the upstream large-edit scratch files in /tmp.
+                move = shlex.join(["mv", "-fT", "--", staged, path])
+                result = self.execute(f'{move} || {{ rm -f -- {shlex.quote(staged)}; exit 1; }}')
+                if result.exit_code != 0:
                     error = "File installation failed or its outcome is unknown."
             results.append(FileUploadResponse(path=path, error=error))
         return results

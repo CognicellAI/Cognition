@@ -21,7 +21,7 @@ from server.app.storage.common import canonical_json_digest
 
 logger = structlog.get_logger(__name__)
 
-from server.app.agent.definition import PublicationPolicy  # noqa: E402
+from server.app.agent.definition import PublicationPolicy, SubagentDefinition  # noqa: E402
 from server.app.agent.mcp_client import McpServerConfig, load_mcp_tools_per_server  # noqa: E402
 from server.app.agent.middleware import (  # noqa: E402
     CognitionObservabilityMiddleware,
@@ -329,6 +329,21 @@ async def _resolve_sandbox_profile_config(
     return profile
 
 
+def _child_restricts_shell(child: Any) -> bool:
+    """A synchronous child inherits the parent's backend and may narrow its tools."""
+    if isinstance(child, SubagentDefinition):
+        child = child.model_dump(exclude_none=True)
+    if not isinstance(child, dict):
+        return True
+    config = child.get("config") or {}
+    return bool(
+        child.get("permissions") or child.get("middleware") or "tools" in child
+        or "execute" in (child.get("interrupt_on") or {})
+        or "execute" in config.get("blocked_tools", [])
+        or "execute" in config.get("excluded_tools", [])
+    )
+
+
 def _inject_subagent_middleware(subagents: list[Any], middleware: list[Any]) -> list[Any]:
     """Inject Cognition security/observability middleware into subagent specs.
 
@@ -493,7 +508,7 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
         and "execute" not in excluded_tools
         and "execute" not in agent_interrupt_on
         and not agent_permissions
-        and not raw_subagents
+        and not any(_child_restricts_shell(child) for child in raw_subagents)
         and not params.middleware
     )
     construct_sandbox = partial(_create_sandbox,
@@ -654,7 +669,7 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
 
     from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
 
-    from server.app.agent.definition import AgentConfig, SubagentDefinition
+    from server.app.agent.definition import AgentConfig
     from server.app.agent.resolver import RuntimeResolver
 
     agent_subagents: list[Any] = []
