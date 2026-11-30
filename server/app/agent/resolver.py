@@ -501,11 +501,13 @@ class RuntimeResolver:
         grants = self._settings.provider_bindings
         named = grants.get(provider) if provider and isinstance(grants, dict) else None
         if named is not None:
-            matches = [(provider, named)] if named.admits(scope) and model in named.models else []
+            binding = named.for_scope(scope)
+            matches = [(provider, binding)] if binding and model in binding.models else []
         elif provider:
             return SelectedModelTarget(provider=provider, model_id=model)
         else:
-            matches = [(key, grant) for key, grant in grants.items() if grant.admits(scope) and model in grant.models]
+            matches = [(key, bound) for key, grant in grants.items()
+                       if model in grant.models and (bound := grant.for_scope(scope)) is not None]
         if len(matches) != 1:
             raise LLMProviderConfigError(provider=provider or "selection", reason="Provider binding unavailable")
         key, grant = matches[0]
@@ -535,9 +537,9 @@ class RuntimeResolver:
         ):
             raise LLMProviderConfigError(provider=target.provider, reason="Vertex requires a deployment project and ADC")
         matches = [
-            binding for name, binding in self._settings.provider_bindings.items()
+            binding for name, grant in self._settings.provider_bindings.items()
             if (target.provider_id is None or target.provider_id == name)
-            and binding.admits(scope)
+            and (binding := grant.for_scope(scope)) is not None
             and binding.provider == target.provider
             and target.model_id in binding.models
             and binding.api_key_env == target.api_key_env
@@ -786,8 +788,9 @@ class RuntimeResolver:
             ) from exc
 
         if provider_config is None:
-            binding = self._settings.provider_bindings.get(provider_id)
-            if binding is None or not binding.admits(scope or {}) or len(binding.models) != 1:
+            grant = self._settings.provider_bindings.get(provider_id)
+            binding = grant.for_scope(scope or {}) if grant else None
+            if binding is None or len(binding.models) != 1:
                 raise LLMProviderConfigError(provider=provider_id, reason="Provider binding unavailable")
             return SelectedModelTarget(
                 provider=binding.provider, provider_id=provider_id, model_id=binding.models[0],
