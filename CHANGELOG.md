@@ -9,6 +9,12 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.2] — 2026-11-30
+
+### Fixed
+
+- AWS Lambda MicroVM downloads preserve bounded error responses. A missing optional workspace file such as `AGENTS.md` no longer aborts an Agent turn as an invalid path. Permission failures remain distinct. The workspace file protocol and database schema 011 are unchanged.
+
 ## [0.17.1] — 2026-11-30
 
 ### Added
