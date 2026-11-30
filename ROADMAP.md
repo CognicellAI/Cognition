@@ -1,5 +1,11 @@
 # Cognition Roadmap
 
+## Runtime dependency refresh
+
+Cognition's Python 3.11+ workspace now resolves Deep Agents 0.7.43, LangChain 1.5.2 and LangGraph 1.2.24. The upgraded OpenAI and Anthropic providers use HTTPX2. The model resolver enforces the existing redirect policy on both synchronous and asynchronous clients.
+
+The Kubernetes adapter uses agent-sandbox SDK 0.4.6 with the v1alpha1 SandboxTemplate API. Adopting SDK 0.5 or later requires a coordinated warm-pool and cluster API migration. See the [Kubernetes prerequisites](docs/guides/deployment.md).
+
 ## Runtime hardening implementation
 
 Implemented on the integration branch based on upstream `f096674`. The executable revision qualified here is `241df06`. Upstream review and release admission are pending. The [proposal sequence](docs/proposals/index.md#hardening-implementation-order) records migration plans, dependencies, and acceptance cases. Delivery estimates are relative, with M representing a bounded subsystem change and L a change spanning persistence or execution backends.

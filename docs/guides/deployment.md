@@ -342,8 +342,8 @@ When deploying Cognition on Kubernetes, the Docker sandbox backend does not work
 
 | Prerequisite | Install | Purpose |
 |---|---|---|
-| agent-sandbox controller (v0.3.10+) | `kubectl apply -f .../v0.3.10/manifest.yaml` | Reconciles Sandbox CRs into pods |
-| agent-sandbox extensions | `kubectl apply -f .../v0.3.10/extensions.yaml` | SandboxTemplate, SandboxClaim CRDs |
+| agent-sandbox controller with the v1alpha1 template API (v0.3.10–v0.4.6) | `kubectl apply -f .../v0.4.6/manifest.yaml` | Reconciles Sandbox CRs into pods |
+| agent-sandbox extensions | `kubectl apply -f .../v0.4.6/extensions.yaml` | SandboxTemplate, SandboxClaim CRDs |
 | sandbox-router Deployment + Service | Deploy from [agent-sandbox router](https://github.com/kubernetes-sigs/agent-sandbox) | Proxies commands to sandbox pods |
 
 These are cluster-scoped infrastructure and are **not** bundled in Cognition's Helm chart.

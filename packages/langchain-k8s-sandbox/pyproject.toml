@@ -23,7 +23,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-k8s = ["k8s-agent-sandbox>=0.3.10"]
+# v0.5 switched from SandboxTemplate to the v1beta1 warm-pool API.
+k8s = ["k8s-agent-sandbox>=0.4.6,<0.5"]
 test = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",

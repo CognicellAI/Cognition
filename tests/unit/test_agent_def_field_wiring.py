@@ -960,8 +960,8 @@ class TestConfigMaxTokens:
         settings.openai_compatible_base_url = "https://example.com/v1"
         resolver = RuntimeResolver(config_store=None, settings=settings)
 
-        import httpx
-        with httpx.Client() as http, patch("server.app.agent.resolver.init_chat_model") as init_model:
+        import httpx2
+        with httpx2.Client() as http, patch("server.app.agent.resolver.init_chat_model") as init_model:
             init_model.return_value.root_client._client = http
             init_model.return_value.root_async_client._client = http
             resolver.build_model(

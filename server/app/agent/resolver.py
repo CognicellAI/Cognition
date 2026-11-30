@@ -180,7 +180,7 @@ class RuntimeResolver:
     @staticmethod
     def _http_model(model_id: str, options: dict[str, Any]) -> BaseChatModel:
         """Pin redirect policy on the actual pooled clients used by the pinned SDKs."""
-        import httpx
+        import httpx2
 
         model = cast(Any, init_chat_model(model_id, **options))
         if options["model_provider"] == "openai":
@@ -189,7 +189,7 @@ class RuntimeResolver:
             clients = (model._client, model._async_client)
         for sdk in clients:
             http = sdk._client
-            if not isinstance(http, (httpx.Client, httpx.AsyncClient)):
+            if not isinstance(http, (httpx2.Client, httpx2.AsyncClient)):
                 raise LLMProviderConfigError(provider=options["model_provider"], reason="Unsupported provider transport")
             http.follow_redirects = False
         return cast(BaseChatModel, model)
