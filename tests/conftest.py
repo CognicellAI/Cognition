@@ -37,6 +37,7 @@ async def setup_storage_backend():
         set_storage_backend_dep,
     )
     from server.app.llm.deep_agent_service import SessionAgentManager
+    from server.app.rate_limiter import RateLimitConfig, get_rate_limiter
     from server.app.storage.artifact_store import MemoryArtifactStore
     from server.app.storage.config_registry import MemoryConfigRegistry
     from server.app.storage.config_store import (
@@ -44,6 +45,7 @@ async def setup_storage_backend():
         set_default_config_store,
     )
     from server.app.storage.mcp_readiness import MemoryMcpReadinessRepository
+    get_rate_limiter(RateLimitConfig())
 
     with tempfile.TemporaryDirectory() as tmpdir:
         storage = SqliteStorageBackend(

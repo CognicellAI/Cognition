@@ -527,7 +527,7 @@ class TestStructuredOutputAndContextControls:
         agent_def = AgentDefinition(
             name="test-agent",
             system_prompt="test",
-            response_format="tests.fixtures.schemas.CodeReviewResult",
+            response_format={"type": "object", "title": "CodeReviewResult"},
         )
         mock_def_registry = MagicMock()
         mock_def_registry.get = MagicMock(return_value=agent_def)
@@ -537,7 +537,7 @@ class TestStructuredOutputAndContextControls:
 
         params = _get_params(create_agent_mock)
         assert params is not None
-        assert params.response_format == "tests.fixtures.schemas.CodeReviewResult"
+        assert params.response_format == {"type": "object", "title": "CodeReviewResult"}
 
     @pytest.mark.asyncio
     async def test_session_response_format_overrides_agent_definition(self):
@@ -545,14 +545,14 @@ class TestStructuredOutputAndContextControls:
         from server.app.agent.definition import AgentDefinition
 
         session = _make_session()
-        session.config.response_format = "tests.fixtures.schemas.SessionResult"
+        session.config.response_format = {"type": "object", "title": "SessionResult"}
         mock_runtime = _make_mock_runtime(DoneEvent())
         patches = _base_patches(mock_runtime, session)
 
         agent_def = AgentDefinition(
             name="test-agent",
             system_prompt="test",
-            response_format="tests.fixtures.schemas.AgentResult",
+            response_format={"type": "object", "title": "AgentResult"},
         )
         mock_def_registry = MagicMock()
         mock_def_registry.get = MagicMock(return_value=agent_def)
@@ -562,7 +562,7 @@ class TestStructuredOutputAndContextControls:
 
         params = _get_params(create_agent_mock)
         assert params is not None
-        assert params.response_format == "tests.fixtures.schemas.SessionResult"
+        assert params.response_format == {"type": "object", "title": "SessionResult"}
 
     @pytest.mark.asyncio
     async def test_tool_token_limit_before_evict_passed_to_create_cognition_agent(self):
@@ -883,9 +883,10 @@ class TestConfigMaxTokens:
     async def test_resolve_model_passes_agent_max_tokens_to_build_model(self):
         """agent_def.config.max_tokens must be forwarded to RuntimeResolver.build_model."""
         from server.app.agent.definition import AgentConfig, AgentDefinition
-        from server.app.agent.resolver import RuntimeResolver
+        from server.app.agent.resolver import RuntimeResolver, SelectedModelTarget
+        from server.app.settings import Settings
 
-        settings = MagicMock()
+        settings = Settings(provider_bindings={"test": {"scope": {}, "provider": "openai", "models": ["gpt-4o"]}})
         resolver = RuntimeResolver(config_store=None, settings=settings)
         session = _make_session()
         agent_def = AgentDefinition(
@@ -899,7 +900,7 @@ class TestConfigMaxTokens:
                 resolver,
                 "select_model_target_for_session",
                 new=AsyncMock(
-                    return_value=MagicMock(
+                    return_value=SelectedModelTarget(
                         provider="openai",
                         model_id="gpt-4o",
                         api_key_env=None,
@@ -959,9 +960,10 @@ class TestConfigMaxTokens:
         settings.openai_compatible_base_url = "https://example.com/v1"
         resolver = RuntimeResolver(config_store=None, settings=settings)
 
-        with patch(
-            "server.app.agent.resolver.init_chat_model", return_value=MagicMock()
-        ) as init_model:
+        import httpx
+        with httpx.Client() as http, patch("server.app.agent.resolver.init_chat_model") as init_model:
+            init_model.return_value.root_client._client = http
+            init_model.return_value.root_async_client._client = http
             resolver.build_model(
                 provider="openai_compatible",
                 model_id="kimi-k2.5",

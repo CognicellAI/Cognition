@@ -26,7 +26,7 @@ C4Deployment
     Deployment_Node(cluster, "Kubernetes cluster", "Kubernetes") {
         Deployment_Node(app_ns, "Cognition namespace", "Namespace") {
             Container(service, "Cognition Service", "ClusterIP", "Ports 8000 and 9090")
-            Container(server, "Cognition server replicas", "Deployment, default 3 pods", "FastAPI, runtime, process-local caches and stream control")
+            Container(server, "Cognition server replicas", "Deployment, one pod by default", "FastAPI, runtime, process-local caches and stream control")
             Container(workspace, "Workspace volume", "emptyDir or RWX PVC", "Config and file-managed extensions")
             ContainerDb(postgres, "PostgreSQL", "External service or CloudNativePG", "Shared runtime, config, artifacts, checkpoints, and Store")
         }
@@ -102,7 +102,7 @@ The Helm chart supplies:
 - An ephemeral workspace by default or optional ReadWriteMany persistent volume
 - Service-account and role permissions for agent-sandbox resources
 - An optional deny-egress NetworkPolicy for sandbox pods
-- Pod anti-affinity and a default replica count of three
+- Pod anti-affinity and a default replica count of one
 
 The chart does not deploy PostgreSQL. It expects an external service; a
 CloudNativePG example is present under `deploy/cnpg/`.
@@ -118,7 +118,7 @@ identical immutable workspace content or a correctly shared volume. An
 The server calls the Kubernetes API and agent-sandbox router/controller. A
 `SandboxTemplate` selects the runtime image. Each lazily provisioned sandbox
 runs the command/file server, can receive a shutdown time, and may come from a
-warm pool. Scope-derived labels and session identity are added to resources.
+warm pool. Opaque assignment labels correlate sandbox resources.
 
 ### AWS Lambda MicroVM sandbox
 
@@ -134,22 +134,19 @@ metadata.
 | --- | --- |
 | Sessions and message projections | Active `SessionAgentManager` services |
 | Runtime tasks, runs, and events | Live graph invocation and abort handles |
-| Config entities and change records | Compiled graph cache |
-| Artifacts | Native SSE request buffers |
-| LangGraph checkpoints and Store | Rate-limit buckets |
-| Idempotency records | File watcher and model-catalog cache |
+| Config entities and change records | Live compiled graph |
+| Artifacts | Transient SSE token frames |
+| LangGraph checkpoints, Store and PostgreSQL rate budgets | Worker-local execution handles |
+| Idempotency records | Model-catalog cache |
 | Durable polling/replay sources | Sandbox object handles and in-process quotas |
 
-This division means PostgreSQL makes state recoverable but does not turn every
-runtime action into a distributed coordinator. Native streaming and immediate
-abort are tied to the serving process. A2A subscription and REST polling are
-more portable because they read durable task/run/event state.
+A peer can read retained native events and persist cancellation for the executing worker to observe. Sandbox handles and compute quotas are local. Select one replica when a workflow requires continuous sandbox ownership.
 
 ## Operability surfaces
 
 | Surface | Current behavior |
 | --- | --- |
-| `/health` | Returns version and active-session count by listing stored sessions |
+| `/health` | Reports process health and version. The compatibility field `active_sessions` is null. |
 | `/ready` | Probes the selected runtime and artifact stores. Returns HTTP 503 when a probe fails. |
 | Metrics port | Separate Prometheus HTTP server with independent metrics configuration |
 | Tracing | Optional FastAPI/LangChain instrumentation and custom OTLP spans |
@@ -159,7 +156,7 @@ more portable because they read durable task/run/event state.
 | Container health | Docker and Helm probe FastAPI health/readiness routes |
 
 Prometheus request labels use the matched route template or `unmatched`.
-`/health` work grows with the number of sessions. See the
+See the
 [code-derived risk register](10-code-derived-risks.md#operability-and-delivery).
 
 ## Schema and release operations

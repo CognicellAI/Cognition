@@ -19,6 +19,7 @@ import json
 import time
 import uuid
 from collections.abc import AsyncGenerator, Mapping
+from contextlib import aclosing
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -27,6 +28,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
+from server.app.agent.stream_ticks import STREAM_TICK, with_stream_ticks
 from server.app.agent.task_runtime import AgentTaskRuntime, SubmitTask
 from server.app.api.dependencies import (
     get_artifact_store,
@@ -79,7 +81,7 @@ from server.app.observability import (
     set_span_attributes,
     storage_backend_label,
 )
-from server.app.rate_limiter import RateLimiter
+from server.app.rate_limiter import RateLimiter, budget_key
 from server.app.runtime_projection import (
     ActiveRunConflictError,
     RuntimeProjectionService,
@@ -88,6 +90,7 @@ from server.app.runtime_projection import (
 from server.app.settings import Settings
 from server.app.storage.artifact_store import ArtifactStore
 from server.app.storage.backend import StorageBackend
+from server.app.storage.common import canonical_json_digest
 from server.app.storage.config_store import ConfigStore
 
 router = APIRouter(prefix="/sessions/{session_id}/messages", tags=["messages"])
@@ -367,6 +370,29 @@ async def _touch_session_activity(
         )
 
 
+async def _observe_run_control(source: AsyncGenerator[StreamEvent, None], run: SessionRun | None, store: StorageBackend, *, interval: float = 0.5) -> AsyncGenerator[StreamEvent, None]:
+    if run is None:
+        async for item in source:
+            yield item
+        return
+
+    async def canceled() -> bool:
+        current = await store.get_run(run.id, run.effective_scope)
+        return current is None or current.status in {RunStatus.ABORTING, RunStatus.ABORTED}
+
+    if not await canceled():
+        async with aclosing(with_stream_ticks(source, interval)) as events:
+            async for item in events:
+                if item is STREAM_TICK:
+                    if await canceled():
+                        break
+                else:
+                    yield item
+            else:
+                return
+    yield ErrorEvent(message="Execution aborted", code="ABORTED")
+
+
 async def agent_event_stream(
     session_id: str,
     thread_id: str,
@@ -408,6 +434,9 @@ async def agent_event_stream(
     scope_keys: list[str] | None = list(scope.keys()) if scope else None
 
     try:
+        if run is not None and projection is not None and not await projection.claim_dispatch(run):
+            yield EventBuilder.error("Attempt no longer available for execution", code="ABORTED")
+            return
         # Get or create agent service for this session
         service = agent_manager.get_service(session_id)
 
@@ -502,7 +531,7 @@ async def agent_event_stream(
 
         # Stream response using DeepAgents with multi-step support
         # Pass agent_manager to enable abort functionality
-        async for event in _agent_run_events():
+        async for event in _observe_run_control(_agent_run_events(), run, store):
             if isinstance(event, TokenEvent):
                 assistant_content_parts.append(event.content)
                 sse = EventBuilder.token(event.content)
@@ -1454,15 +1483,7 @@ async def send_message(
     - `error`: Error occurred
     - `done`: Stream complete
     """
-    # Check rate limit
-    # Use scope-based key if scoping is enabled, otherwise use IP
-    if settings.scoping_enabled and not scope.is_empty():
-        rate_limit_key = f"session:{session_id}:scope:{scope.get_all()}"
-    else:
-        client_ip = http_request.client.host if http_request.client else "unknown"
-        rate_limit_key = f"session:{session_id}:ip:{client_ip}"
-
-    await rate_limiter.check_rate_limit(rate_limit_key)
+    await rate_limiter.check_rate_limit(budget_key(scope.get_all()))
 
     callback_origin = (
         _approved_callback_origin(str(request.callback_url), settings)
@@ -1487,7 +1508,10 @@ async def send_message(
             detail=f"Session '{session_id}' is in terminal state '{session_status.value}'",
         )
 
+    run_key = None
     if request.idempotency_key:
+        run_key = "native:" + canonical_json_digest([session_id, request.idempotency_key])
+        # Older native runs stored the caller key directly.
         existing_run = await store.get_run_by_idempotency_key(
             session_id,
             request.idempotency_key,
@@ -1503,7 +1527,7 @@ async def send_message(
                 ),
             )
 
-    if agent_manager.active_runtime_count(session_id) > 0:
+    if run_key is None and agent_manager.active_runtime_count(session_id) > 0:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
@@ -1528,20 +1552,17 @@ async def send_message(
                 effective_scope=effective_scope,
                 content=request.content,
                 parent_message_id=request.parent_id,
-                idempotency_key=(
-                    f"native:{session.id}:{request.idempotency_key}"
-                    if request.idempotency_key
-                    else None
-                ),
+                idempotency_key=run_key,
                 workspace_path=workspace_path,
                 session_config=session.config,
                 metadata={"source": "native-rest"},
             )
         )
         if execution.reused:
-            raise RuntimeTaskConflictError(
-                f"Idempotency key was already used for task '{execution.task.id}'",
-                task_id=execution.task.id,
+            raise HTTPException(
+                status_code=409,
+                detail=f"Idempotency key already used for task '{execution.task.id}', run '{execution.run.id}'.",
+                headers={"Location": f"/sessions/{session.id}/runs/{execution.run.id}"},
             )
         run = execution.run
         user_message = execution.user_message

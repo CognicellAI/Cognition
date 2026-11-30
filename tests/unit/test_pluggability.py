@@ -9,13 +9,19 @@ import pytest
 
 from server.app.agent.cognition_agent import (
     CognitionAgentParams,
-    _model_cache_key,
-    clear_agent_cache,
     create_cognition_agent,
 )
 from server.app.agent.definition import AsyncSubagentConfig, ContextPolicy
 from server.app.settings import Settings
 from server.app.storage.config_models import GlobalAgentDefaults
+
+
+@dataclass
+class _ModelRequest:
+    tools: list[Any]
+
+    def override(self, **overrides: Any) -> _ModelRequest:
+        return replace(self, **overrides)
 
 
 class _DefaultsOnlyConfigStore:
@@ -30,25 +36,9 @@ class _DefaultsOnlyConfigStore:
         return self._defaults
 
 
-def test_string_model_cache_key_includes_model_id():
-    """Different string model IDs must not reuse the same compiled graph."""
-    assert _model_cache_key("us.amazon.nova-lite-v1:0") != _model_cache_key(
-        "global.anthropic.claude-sonnet-5"
-    )
-
-
-@dataclass(frozen=True)
-class _ModelRequest:
-    tools: list[Any]
-
-    def override(self, **overrides: Any) -> _ModelRequest:
-        return replace(self, **overrides)
-
-
 @pytest.mark.asyncio
 async def test_create_cognition_agent_pluggability():
     """Verify that create_cognition_agent correctly applies pluggability parameters."""
-    clear_agent_cache()
     with patch("server.app.agent.cognition_agent.create_deep_agent") as mock_create:
         mock_create.return_value = AsyncMock()
         params = CognitionAgentParams(
@@ -69,7 +59,7 @@ async def test_create_cognition_agent_pluggability():
         args, kwargs = mock_create.call_args
         assert kwargs["memory"] == ["TEST_MEMORY.md"]
         assert kwargs["skills"] == [str(Path(".").resolve() / "skills")]
-        assert len(kwargs["subagents"]) == 1
+        assert [s["name"] for s in kwargs["subagents"]] == ["test-subagent", "general-purpose"]
         sa = kwargs["subagents"][0]
         assert sa["name"] == "test-subagent"
         assert sa["system_prompt"] == "..."
@@ -82,13 +72,11 @@ async def test_create_cognition_agent_pluggability():
         middleware_names = [m.name for m in kwargs["middleware"]]
         assert "cognition_observability" in middleware_names
         assert "cognition_streaming" in middleware_names
-    clear_agent_cache()
 
 
 @pytest.mark.asyncio
 async def test_string_model_change_recompiles_agent_graph():
     """Changing a string model ID should produce a fresh Deep Agents graph."""
-    clear_agent_cache()
     with patch("server.app.agent.cognition_agent.create_deep_agent") as mock_create:
         mock_create.return_value = AsyncMock()
 
@@ -106,13 +94,11 @@ async def test_string_model_change_recompiles_agent_graph():
         )
 
         assert mock_create.call_count == 2
-    clear_agent_cache()
 
 
 @pytest.mark.asyncio
 async def test_model_cache_key_change_recompiles_agent_graph():
     """Provider/config identity changes should recompile even for the same model ID."""
-    clear_agent_cache()
     with patch("server.app.agent.cognition_agent.create_deep_agent") as mock_create:
         mock_create.return_value = AsyncMock()
 
@@ -137,7 +123,6 @@ async def test_model_cache_key_change_recompiles_agent_graph():
 @pytest.mark.asyncio
 async def test_excluded_and_blocked_tools_attach_separate_middleware():
     """excluded_tools hide tools; blocked_tools deny execution."""
-    clear_agent_cache()
     with patch("server.app.agent.cognition_agent.create_deep_agent") as mock_create:
         mock_create.return_value = AsyncMock()
 
@@ -178,13 +163,11 @@ async def test_excluded_and_blocked_tools_attach_separate_middleware():
         ]
         assert seen_request is not None
         assert security._blocked_tools == {"execute", "grep"}
-    clear_agent_cache()
 
 
 @pytest.mark.asyncio
 async def test_context_policy_adds_deep_agents_summarization_tool_middleware():
     """ContextPolicy should align to Deep Agents' summarization tool primitive."""
-    clear_agent_cache()
     summarization_tool = object()
     with (
         patch("server.app.agent.cognition_agent.create_deep_agent") as mock_create,
@@ -206,13 +189,11 @@ async def test_context_policy_adds_deep_agents_summarization_tool_middleware():
         _, kwargs = mock_create.call_args
         assert summarization_tool in kwargs["middleware"]
         mock_summarization.assert_called_once()
-    clear_agent_cache()
 
 
 @pytest.mark.asyncio
 async def test_context_policy_can_disable_summarization_tool_middleware():
     """summarization_enabled=False should not attach summarization middleware."""
-    clear_agent_cache()
     with (
         patch("server.app.agent.cognition_agent.create_deep_agent") as mock_create,
         patch(
@@ -230,13 +211,11 @@ async def test_context_policy_can_disable_summarization_tool_middleware():
         )
 
         mock_summarization.assert_not_called()
-    clear_agent_cache()
 
 
 @pytest.mark.asyncio
 async def test_context_policy_does_not_pass_removed_tool_token_kwarg():
     """Deep Agents 0.6.2 removed tool_token_limit_before_evict from create_deep_agent."""
-    clear_agent_cache()
     with patch("server.app.agent.cognition_agent.create_deep_agent") as mock_create:
         mock_create.return_value = AsyncMock()
 
@@ -253,13 +232,11 @@ async def test_context_policy_does_not_pass_removed_tool_token_kwarg():
 
         _, kwargs = mock_create.call_args
         assert "tool_token_limit_before_evict" not in kwargs
-    clear_agent_cache()
 
 
 @pytest.mark.asyncio
 async def test_context_policy_changes_agent_cache_key():
     """Context policy changes should recompile the Deep Agents graph."""
-    clear_agent_cache()
     with patch("server.app.agent.cognition_agent.create_deep_agent") as mock_create:
         mock_create.return_value = AsyncMock()
 
@@ -285,13 +262,11 @@ async def test_context_policy_changes_agent_cache_key():
         )
 
         assert mock_create.call_count == 2
-    clear_agent_cache()
 
 
 @pytest.mark.asyncio
 async def test_rich_interrupt_on_changes_agent_cache_key():
     """Rich HITL config changes should recompile the Deep Agents graph."""
-    clear_agent_cache()
     with patch("server.app.agent.cognition_agent.create_deep_agent") as mock_create:
         mock_create.return_value = AsyncMock()
 
@@ -319,13 +294,11 @@ async def test_rich_interrupt_on_changes_agent_cache_key():
         )
 
         assert mock_create.call_count == 2
-    clear_agent_cache()
 
 
 @pytest.mark.asyncio
 async def test_empty_interrupt_on_overrides_global_defaults():
     """Explicit interrupt_on={} should not inherit default approvals."""
-    clear_agent_cache()
     defaults = GlobalAgentDefaults(
         interrupt_on={"execute": {"allowed_decisions": ["approve", "reject"]}}
     )
@@ -344,13 +317,11 @@ async def test_empty_interrupt_on_overrides_global_defaults():
 
         _, kwargs = mock_create.call_args
         assert kwargs["interrupt_on"] == {}
-    clear_agent_cache()
 
 
 @pytest.mark.asyncio
 async def test_omitted_interrupt_on_inherits_global_defaults():
     """Absent interrupt_on should continue to inherit default approvals."""
-    clear_agent_cache()
     defaults = GlobalAgentDefaults(
         interrupt_on={"execute": {"allowed_decisions": ["approve", "reject"]}}
     )
@@ -370,13 +341,11 @@ async def test_omitted_interrupt_on_inherits_global_defaults():
         assert kwargs["interrupt_on"] == {
             "execute": {"allowed_decisions": ["approve", "reject"]}
         }
-    clear_agent_cache()
 
 
 @pytest.mark.asyncio
 async def test_async_subagents_are_passed_to_deep_agents_subagents():
     """Async subagent specs should use Deep Agents' native subagents input."""
-    clear_agent_cache()
     with patch("server.app.agent.cognition_agent.create_deep_agent") as mock_create:
         mock_create.return_value = AsyncMock()
 
@@ -384,6 +353,7 @@ async def test_async_subagents_are_passed_to_deep_agents_subagents():
             CognitionAgentParams(
                 project_path=".",
                 model="mock:model",
+                settings=Settings(unsafe_local_execution=True, async_delegate_bindings=[{"scope": {}, "url": "https://agents.example.com", "graph_id": "research_graph"}]),
                 async_subagents=[
                     AsyncSubagentConfig(
                         name="researcher",
@@ -402,7 +372,6 @@ async def test_async_subagents_are_passed_to_deep_agents_subagents():
             "graph_id": "research_graph",
             "url": "https://agents.example.com",
         } in kwargs["subagents"]
-    clear_agent_cache()
 
 
 if __name__ == "__main__":

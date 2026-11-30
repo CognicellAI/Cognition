@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
@@ -40,6 +38,7 @@ from server.app.agent.runtime import (
     TokenEvent,
     UsageEvent,
 )
+from server.app.agent.stream_ticks import STREAM_TICK, with_stream_ticks
 from server.app.agent.task_runtime import (
     AgentTaskRuntime,
     CancelTask,
@@ -47,6 +46,7 @@ from server.app.agent.task_runtime import (
     GetTask,
     SubmitTask,
     TaskExecution,
+    TaskInput,
 )
 from server.app.exceptions import RuntimeTaskConflictError, RuntimeTaskNotFoundError
 from server.app.models import RunStatus, TaskStatus
@@ -85,7 +85,7 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 _ARTIFACT_NAME = "response"
-_FLUSH_TICK = object()
+
 _TASK_STATUS_TO_A2A: dict[TaskStatus, int] = {
     TaskStatus.SUBMITTED: TaskState.TASK_STATE_SUBMITTED,
     TaskStatus.WORKING: TaskState.TASK_STATE_WORKING,
@@ -203,6 +203,8 @@ class CognitionA2AExecutor(AgentExecutor):
 
         try:
             existing = await self._runtime.get(GetTask(context.task_id, self._agent_name, scope))
+            input_message = TaskInput(normalized.message_id, normalized.parts, normalized.metadata,
+                                      normalized.extensions, normalized.reference_task_ids)
             if existing is None:
                 execution = await self._runtime.submit(
                     SubmitTask(
@@ -211,6 +213,7 @@ class CognitionA2AExecutor(AgentExecutor):
                         agent_name=self._agent_name,
                         effective_scope=scope,
                         content=user_text,
+                        input_message=input_message,
                         message_id=persisted_message_id or None,
                         idempotency_key=idempotency_key,
                         metadata={
@@ -236,6 +239,7 @@ class CognitionA2AExecutor(AgentExecutor):
                         agent_name=self._agent_name,
                         effective_scope=scope,
                         content=user_text,
+                        input_message=input_message,
                         message_id=persisted_message_id or None,
                         idempotency_key=idempotency_key,
                         metadata={
@@ -265,14 +269,11 @@ class CognitionA2AExecutor(AgentExecutor):
             RUNTIME_ACTIVE_TASKS.labels(transport="a2a").inc()
             active_metric = True
 
-            await self._runtime.persist_input_parts(
-                execution,
-                normalized.parts,
-                message_id=normalized.message_id,
-                message_metadata=normalized.metadata,
-                message_extensions=normalized.extensions,
-                reference_task_ids=normalized.reference_task_ids,
-            )
+            if not await self._runtime.projection.claim_dispatch(execution.run):
+                current = await self._runtime.get(GetTask(execution.task.id, self._agent_name, scope))
+                await event_queue.enqueue_event(await self._task_store.project(current or execution.task))
+                return
+            await self._runtime.materialize_input_artifacts(execution, normalized.parts)
             if a2ui_context is not None and has_agent_function_calls(a2ui_context):
                 messages = build_unknown_agent_function_responses(a2ui_context)
                 record_batch(messages)
@@ -417,7 +418,7 @@ class CognitionA2AExecutor(AgentExecutor):
                 run_id=execution.run.id,
                 trace_parent_span=run_span,
             )
-            event_stream = _with_flush_ticks(source, self._stream_flush_interval)
+            event_stream = with_stream_ticks(source, self._stream_flush_interval)
             async for event in event_stream:
                 current = await self._runtime.get(
                     GetTask(execution.task.id, self._agent_name, scope)
@@ -432,7 +433,7 @@ class CognitionA2AExecutor(AgentExecutor):
                     )
                     return
 
-                if event is _FLUSH_TICK:
+                if event is STREAM_TICK:
                     await flush_text_chunk(last_chunk=False)
                     has_artifact = has_artifact or streamed_chunk
                     continue
@@ -901,38 +902,3 @@ def _artifact_size(kind: str, value: Any) -> int:
     if kind == "data":
         return len(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     return len(str(value).encode("utf-8"))
-
-
-async def _with_flush_ticks(source: AsyncIterator[Any], interval: float) -> AsyncGenerator[Any, None]:
-    """Yield source events plus periodic ticks without cancelling the producer."""
-    done_marker = object()
-    queue: asyncio.Queue[Any] = asyncio.Queue()
-
-    async def produce() -> None:
-        try:
-            async for item in source:
-                await queue.put(item)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:
-            await queue.put(exc)
-        finally:
-            await queue.put(done_marker)
-
-    producer = asyncio.create_task(produce())
-    try:
-        while True:
-            try:
-                event = await asyncio.wait_for(queue.get(), timeout=interval)
-            except TimeoutError:
-                yield _FLUSH_TICK
-                continue
-            if event is done_marker:
-                return
-            if isinstance(event, BaseException):
-                raise event
-            yield event
-    finally:
-        if not producer.done():
-            producer.cancel()
-        await asyncio.gather(producer, return_exceptions=True)

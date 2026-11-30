@@ -33,10 +33,19 @@ def test_get_provider_defaults() -> None:
     assert response.json()["provider"] == "openai_compatible"
 
 
-def test_patch_provider_defaults() -> None:
+def test_patch_provider_defaults(monkeypatch) -> None:
+    from server.app.capability_bindings import ProviderBinding
+    from server.app.settings import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "provider_bindings", {"fixture": ProviderBinding(
+        scope={}, provider="openai_compatible", models=["gpt-4.1"], base_url="https://fixture.test/v1",
+    )})
+    denied = client.patch("/config/defaults/provider", json={"provider": "fixture", "model": "unavailable"})
+    assert denied.status_code == 403
     response = client.patch(
         "/config/defaults/provider",
-        json={"max_tokens": 32000, "model": "gpt-4.1"},
+        json={"max_tokens": 32000, "model": "gpt-4.1", "provider": "fixture"},
     )
 
     assert response.status_code == 200
@@ -53,7 +62,13 @@ def test_get_agent_defaults() -> None:
     assert response.json()["permissions"] == []
 
 
-def test_patch_agent_defaults() -> None:
+def test_patch_agent_defaults(monkeypatch) -> None:
+    from server.app.capability_bindings import AsyncDelegateBinding
+    from server.app.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), "async_delegate_bindings", [
+        AsyncDelegateBinding(scope={}, url="https://delegate.test", graph_id="research_graph")
+    ])
     response = client.patch(
         "/config/defaults/agent",
         json={
@@ -77,6 +92,7 @@ def test_patch_agent_defaults() -> None:
                     "name": "researcher",
                     "description": "Runs long research tasks",
                     "graph_id": "research_graph",
+                    "url": "https://delegate.test",
                 }
             ],
             "context_policy": {

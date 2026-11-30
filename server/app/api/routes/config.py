@@ -1,121 +1,34 @@
-"""Config API routes.
-
-REST endpoints for server configuration.
-
-Note: Authentication is the responsibility of the application layer.
-Apps should protect these endpoints via middleware, proxy, or dependencies.
-Cognition does not enforce auth - it validates inputs and updates config files only.
-"""
-
-from datetime import UTC, datetime
-from pathlib import Path
+"""Scoped provider and Agent defaults and read-only deployment information."""
 from typing import Any
 
 import structlog
-import yaml
 from fastapi import APIRouter, Depends, HTTPException
 
+from server.app.agent.capability_policy import admit_agent_defaults, admit_provider_defaults
 from server.app.api.dependencies import (
     get_config_store,
     get_model_catalog_dep,
+    get_scope_dep,
     get_settings_dep,
 )
 from server.app.api.models import (
     ConfigResponse,
-    ConfigRollbackResponse,
-    ConfigUpdateRequest,
-    ConfigUpdateResponse,
     GlobalAgentDefaultsResponse,
     GlobalAgentDefaultsUpdate,
     GlobalProviderDefaultsResponse,
     GlobalProviderDefaultsUpdate,
 )
+from server.app.api.scoping import SessionScope
+from server.app.capability_bindings import CapabilityDeniedError
 from server.app.config_loader import load_config
 from server.app.llm.model_catalog import ModelCatalog
-from server.app.settings import Settings
+from server.app.settings import Settings, get_settings
 from server.app.storage.config_models import GlobalAgentDefaults
 from server.app.storage.config_store import ConfigStore
 
 router = APIRouter(prefix="/config", tags=["config"])
 
 logger = structlog.get_logger(__name__)
-
-# Allowed config fields for PATCH
-# Agent/LLM config has moved to ConfigStore-backed endpoints — only infrastructure fields remain here.
-ALLOWED_CONFIG_PATHS = {
-    # Rate limiting
-    "rate_limit.per_minute",
-    "rate_limit.burst",
-    # Observability
-    "observability.otel_enabled",
-    "observability.otel_max_export_bytes",
-    "observability.otlp_queue_size",
-    "observability.otlp_export_timeout_ms",
-    "observability.trace_sample_ratio",
-    "observability.trace_detail",
-    "observability.otlp_metric_export_interval_ms",
-    "observability.metrics_enabled",
-    "observability.metrics_port",
-    "observability.otel_endpoint",
-    "observability.log_format",
-}
-
-
-def validate_and_extract_changes(
-    updates: ConfigUpdateRequest,
-) -> dict[str, Any]:
-    """Validate request and extract allowed changes.
-
-    Only rate_limit and observability fields are accepted here.
-    Agent/LLM configuration has moved to the ConfigStore-backed API
-    (PATCH /agents, POST /models/providers, etc.).
-    """
-    changes = {}
-
-    if updates.rate_limit:
-        for key, value in updates.rate_limit.items():
-            path = f"rate_limit.{key}"
-            if path not in ALLOWED_CONFIG_PATHS:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Field '{path}' is not allowed to be updated",
-                )
-            changes[path] = value
-
-    if updates.observability:
-        for key, value in updates.observability.items():
-            path = f"observability.{key}"
-            if path not in ALLOWED_CONFIG_PATHS:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Field '{path}' is not allowed to be updated",
-                )
-            changes[path] = value
-
-    return changes
-
-
-def merge_configs(current: dict, changes: dict[str, Any]) -> dict:
-    """Merge changes into current config."""
-    result = current.copy()
-
-    for path, value in changes.items():
-        parts = path.split(".")
-        target = result
-        for part in parts[:-1]:
-            if part not in target:
-                target[part] = {}
-            target = target[part]
-        target[parts[-1]] = value
-
-    return result
-
-
-def save_config(config: dict, config_path: Path) -> None:
-    """Save configuration to YAML file."""
-    with open(config_path, "w") as f:
-        yaml.dump(config, f, default_flow_style=False, sort_keys=False)
-
 
 def _provider_defaults_response(defaults: Any) -> GlobalProviderDefaultsResponse:
     return GlobalProviderDefaultsResponse(
@@ -148,6 +61,7 @@ def _agent_defaults_response(defaults: Any) -> GlobalAgentDefaultsResponse:
 
 @router.get("", response_model=ConfigResponse)
 async def get_config(
+    scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
     config_store: ConfigStore = Depends(get_config_store),  # noqa: B008
     catalog: ModelCatalog = Depends(get_model_catalog_dep),  # noqa: B008
@@ -157,7 +71,7 @@ async def get_config(
 
     available_providers: list[dict[str, Any]] = []
     try:
-        providers = await config_store.list_providers(scope=None)
+        providers = await config_store.list_providers(scope=scope.get_all())
 
         seen_types: set[str] = set()
         for p in providers:
@@ -196,107 +110,62 @@ async def get_config(
     )
 
 
-@router.patch("", response_model=ConfigUpdateResponse)
-async def patch_config(
-    updates: ConfigUpdateRequest,
-    settings: Settings = Depends(get_settings_dep),  # noqa: B008
-) -> ConfigUpdateResponse:
-    """Update server configuration. Apps handle auth via middleware."""
-    changes = validate_and_extract_changes(updates)
-
-    if not changes:
-        raise HTTPException(status_code=422, detail="No valid changes provided")
-
-    current_config = load_config(cwd=settings.workspace_path)
-    config_path = Path(".cognition/config.yaml")
-    backup_path = Path(".cognition/config.yaml.backup")
-
-    # Ensure .cognition directory exists before writing
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if config_path.exists():
-        save_config(current_config, backup_path)
-
-    new_config = merge_configs(current_config, changes)
-    save_config(new_config, config_path)
-
-    logger.info("config_updated", changes=changes)
-
-    return ConfigUpdateResponse(
-        updated=True,
-        changes=changes,
-        backup_created=config_path.exists(),
-        timestamp=datetime.now(UTC).isoformat(),
-    )
-
-
-@router.post("/rollback", response_model=ConfigRollbackResponse)
-async def rollback_config(
-    settings: Settings = Depends(get_settings_dep),  # noqa: B008
-) -> ConfigRollbackResponse:
-    """Rollback configuration to last backup. Apps handle auth via middleware."""
-    backup_path = Path(".cognition/config.yaml.backup")
-    if not backup_path.exists():
-        raise HTTPException(status_code=404, detail="No backup found to rollback to")
-
-    with open(backup_path) as f:
-        backup_config = yaml.safe_load(f)
-
-    config_path = Path(".cognition/config.yaml")
-    # Ensure .cognition directory exists before writing
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    save_config(backup_config, config_path)
-
-    logger.info("config_rolled_back")
-
-    return ConfigRollbackResponse(
-        rolled_back=True,
-        timestamp=datetime.now(UTC).isoformat(),
-    )
-
-
 @router.get("/defaults/provider", response_model=GlobalProviderDefaultsResponse)
 async def get_provider_defaults(
+    scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
     config_store: ConfigStore = Depends(get_config_store),  # noqa: B008
 ) -> GlobalProviderDefaultsResponse:
     """Return effective global provider defaults from ConfigStore."""
-    defaults = await config_store.get_global_provider_defaults()
+    defaults = await config_store.get_global_provider_defaults(scope.get_all())
     return _provider_defaults_response(defaults)
 
 
 @router.patch("/defaults/provider", response_model=GlobalProviderDefaultsResponse)
 async def patch_provider_defaults(
     updates: GlobalProviderDefaultsUpdate,
+    scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
     config_store: ConfigStore = Depends(get_config_store),  # noqa: B008
 ) -> GlobalProviderDefaultsResponse:
     """Partially update global provider defaults in ConfigStore."""
-    current = await config_store.get_global_provider_defaults()
+    current = await config_store.get_global_provider_defaults(scope.get_all())
     merged = current.model_copy(update=updates.model_dump(exclude_none=True))
-    await config_store.set_global_provider_defaults(merged)
+    try:
+        admit_provider_defaults(merged, scope.get_all(), get_settings())
+    except CapabilityDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Provider binding unavailable") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Unknown registered prompt") from exc
+    await config_store.set_global_provider_defaults(merged, scope.get_all())
     return _provider_defaults_response(merged)
 
 
 @router.get("/defaults/agent", response_model=GlobalAgentDefaultsResponse)
 async def get_agent_defaults(
+    scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
     config_store: ConfigStore = Depends(get_config_store),  # noqa: B008
 ) -> GlobalAgentDefaultsResponse:
     """Return effective global agent defaults from ConfigStore."""
-    defaults = await config_store.get_global_agent_defaults()
+    defaults = await config_store.get_global_agent_defaults(scope.get_all())
     return _agent_defaults_response(defaults)
 
 
 @router.patch("/defaults/agent", response_model=GlobalAgentDefaultsResponse)
 async def patch_agent_defaults(
     updates: GlobalAgentDefaultsUpdate,
+    scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
     config_store: ConfigStore = Depends(get_config_store),  # noqa: B008
 ) -> GlobalAgentDefaultsResponse:
     """Partially update global agent defaults in ConfigStore."""
-    current = await config_store.get_global_agent_defaults()
+    current = await config_store.get_global_agent_defaults(scope.get_all())
     merged = GlobalAgentDefaults.model_validate(
         {
             **current.model_dump(mode="json"),
             **updates.model_dump(exclude_none=True, mode="json"),
         }
     )
-    await config_store.set_global_agent_defaults(merged)
+    try:
+        await admit_agent_defaults(merged, scope.get_all(), config_store, get_settings())
+    except CapabilityDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Agent capability binding unavailable") from exc
+    await config_store.set_global_agent_defaults(merged, scope.get_all())
     return _agent_defaults_response(merged)

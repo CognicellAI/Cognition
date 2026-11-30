@@ -1,3 +1,15 @@
+{{- if or (hasKey .Values.config.agent "skills") (hasKey .Values.config "skillSources") }}
+{{- fail "Retired skill selectors: remove config.agent.skills and config.skillSources. Populate config.skills or the deployed .cognition/skills directory." }}
+{{- end }}
+{{- if and (eq .Values.config.sandbox.backend "local") (not .Values.config.sandbox.allowUnsafeLocalExecution) }}
+{{- fail "local sandbox requires config.sandbox.allowUnsafeLocalExecution=true for trusted development" }}
+{{- end }}
+{{- if not (has .Values.config.sandbox.backend (list "local" "kubernetes" "aws_lambda_microvm")) }}
+{{- fail "Select a Kubernetes chart sandbox profile: kubernetes, aws_lambda_microvm, or local for trusted development" }}
+{{- end }}
+{{- if and (not .Values.database.existingSecretName) (not .Values.database.password) }}
+{{- fail "PostgreSQL requires database.existingSecretName with a URI or database.password for the configured host" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,23 +46,6 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       initContainers:
-        - name: wait-for-db
-          image: busybox:1.36
-          command:
-            - sh
-            - -c
-            - |
-              echo "Waiting for database at {{ .Values.database.host }}:5432..."
-              until nc -z {{ .Values.database.host }} 5432; do
-                echo "Database not ready yet, waiting..."
-                sleep 2
-              done
-              echo "Database is ready!"
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            runAsNonRoot: true
-            runAsUser: 1000
         - name: init-workspace
           image: busybox:1.36
           command:
@@ -116,7 +111,7 @@ spec:
               value: "0.0.0.0"
             - name: COGNITION_PORT
               value: "{{ .Values.service.port }}"
-            - name: COGNITION_WORKSPACE_ROOT
+            - name: COGNITION_LOCAL_WORKSPACE_ROOT
               value: "/home/cognition"
             - name: COGNITION_LOG_LEVEL
               value: "{{ .Values.config.logLevel }}"
@@ -140,22 +135,10 @@ spec:
                   name: {{ .Values.database.existingSecretName }}
                   key: {{ .Values.database.existingSecretKey | default "uri" }}
               {{- else }}
-              value: "postgresql+asyncpg://{{ .Values.database.user }}:$(DB_PASSWORD)@{{ .Values.database.host }}:5432/{{ .Values.database.name }}"
+              value: "postgresql+asyncpg://{{ .Values.database.user }}:$(DB_PASSWORD)@{{ .Values.database.host }}:{{ .Values.database.port }}/{{ .Values.database.name }}"
               {{- end }}
             
             # Provider settings
-            - name: COGNITION_LLM_PROVIDER
-              value: "{{ .Values.config.llm.provider }}"
-            - name: COGNITION_LLM_MODEL
-              value: "{{ .Values.config.llm.model }}"
-            {{- if .Values.config.llm.temperature }}
-            - name: COGNITION_LLM_TEMPERATURE
-              value: "{{ .Values.config.llm.temperature }}"
-            {{- end }}
-            {{- if .Values.config.llm.maxTokens }}
-            - name: COGNITION_LLM_MAX_TOKENS
-              value: "{{ .Values.config.llm.maxTokens }}"
-            {{- end }}
             {{- if .Values.config.llm.openaiCompatibleBaseUrl }}
             - name: COGNITION_OPENAI_COMPATIBLE_BASE_URL
               value: "{{ .Values.config.llm.openaiCompatibleBaseUrl }}"
@@ -207,6 +190,16 @@ spec:
             {{- end }}
             
             # Sandbox settings
+            - name: COGNITION_PROVIDER_BINDINGS
+              value: {{ .Values.config.providerBindings | toJson | quote }}
+            - name: COGNITION_ASYNC_DELEGATE_BINDINGS
+              value: {{ .Values.config.asyncDelegateBindings | toJson | quote }}
+            - name: COGNITION_SANDBOX_BINDINGS
+              value: {{ .Values.config.sandbox.bindings | toJson | quote }}
+            - name: COGNITION_MCP_BINDINGS
+              value: {{ .Values.config.mcp.bindings | toJson | quote }}
+            - name: COGNITION_ALLOW_UNSAFE_LOCAL_EXECUTION
+              value: {{ .Values.config.sandbox.allowUnsafeLocalExecution | quote }}
             - name: COGNITION_SANDBOX_BACKEND
               value: "{{ .Values.config.sandbox.backend }}"
             {{- if eq .Values.config.sandbox.backend "kubernetes" }}

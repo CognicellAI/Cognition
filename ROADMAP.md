@@ -1,5 +1,21 @@
 # Cognition Roadmap
 
+## Runtime hardening implementation
+
+Implemented on the integration branch based on upstream `f096674`. The executable revision qualified here is `241df06`. Upstream review and release admission are pending. The [proposal sequence](docs/proposals/index.md#hardening-implementation-order) records migration plans, dependencies, and acceptance cases. Delivery estimates are relative, with M representing a bounded subsystem change and L a change spanning persistence or execution backends.
+
+| Priority and work | Layers | Effort | Acceptance |
+| --- | --- | --- | --- |
+| P0 configuration authority | 1, 4–6 | L | Typed configuration at write and run, bound credentials, exact writes and preflight |
+| P0 atomic run lifecycle | 2, 4, 6 | L | Native and A2A retry, contention, rollback and prior data upgrade across SQL engines |
+| P1 child and sandbox isolation | 2–4 | L | Delegated restrictions, bounded execution and transfers, confirmed release and scoped state |
+| P1 replica coordination | 2, 4, 6 | L | Two-process OAuth, reconnect, abort, budget and invalidation acceptance on PostgreSQL |
+| P1 adapter and release cleanup | 2–7 | M | Installed wheel commands, chart, migrations and A2A TCK |
+
+The branch adds scoped relational transactions, uniqueness preflight, request recovery, bounded budgets, durable OAuth handoffs, graph state views and a read-only event tail. See the [operator cutover](docs/guides/deployment.md#runtime-hardening-branch-cutover). SQLite and PostgreSQL passed upgrade, downgrade and re-upgrade from schema 007. Two independent workers passed the PostgreSQL coordination checks. Real Docker and Kubernetes sandboxes passed file transfer, deadline and release checks. The installed wheel passed SQLite readiness and configuration preflight without PostgreSQL drivers. The default MicroVM command server and SDK were tested locally. Live AWS allocation and warm resume remain unverified on this revision.
+
+The official full A2A 1.0 TCK at `5996b79` reported 91 passed, one failed and 173 skipped. Cognition returned the required unsupported-media code for CORE-SEND-003. The pinned validator expects a successful operation. Release review must retain this disposition. [A2A TCK issue 202](https://github.com/a2aproject/a2a-tck/issues/202) · [Runtime admission decision](docs/architecture/decisions/0006-runtime-admission-and-execution-ownership.md)
+
 ## MCP transport resilience
 
 - Category: bug fix, Layer 4 Agent runtime.

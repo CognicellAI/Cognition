@@ -46,8 +46,6 @@ dependencies = [
     "click>=8.3.3",
     "typer>=0.12.0",
     "rich>=13.0.0",
-    # File watching
-    "watchdog>=6.0.0",
     # Observability
     "opentelemetry-api>=1.28.0",
     "opentelemetry-sdk>=1.28.0",
@@ -62,7 +60,6 @@ dependencies = [
     # A2A (Agent-to-Agent Protocol) - Inbound server adapter
     "a2a-sdk>=1.0.3",
     # AWS Lambda MicroVM sandbox adapter (boto3 is optional/lazy)
-    "langchain-aws-lambda-microvms>=0.1.0",
     "jsonschema>=4.26.0",
 ]
 
@@ -124,7 +121,6 @@ all = [
 cognition = "server.app.cli:main"
 cognition-server = "server.app.cli:main"
 cognition-cli = "client.cli.main:main"
-cognition-client = "client.tui.app:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -268,7 +264,6 @@ module = [
     "psycopg",
     "psycopg.*",
     "psycopg_pool",
-    "watchdog.*",
     "yaml",
 ]
 ignore_missing_imports = true

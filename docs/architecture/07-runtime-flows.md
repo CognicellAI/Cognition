@@ -27,7 +27,7 @@ sequenceDiagram
     participant Registry as ConfigRegistry/ConfigStore
     participant Artifact as ArtifactStore
     participant Runtime as Runtime services
-    participant Optional as A2A/watcher/telemetry/rate limit
+    participant Optional as A2A/telemetry/rate limit
 
     Operator->>FastAPI: Start Uvicorn
     FastAPI->>Storage: create + initialize
@@ -41,7 +41,7 @@ sequenceDiagram
         FastAPI->>Optional: mount Agent Card and JSON-RPC routes
     end
     FastAPI->>Optional: create model catalog and validate K8s
-    FastAPI->>Optional: start file watcher, tracing, metrics, MLflow, limiter
+    FastAPI->>Optional: initialize tracing, metrics and limiter
     FastAPI-->>Operator: ready to accept requests
 ```
 
@@ -81,15 +81,14 @@ sequenceDiagram
     Gateway->>Messages: POST /sessions/{id}/messages + scope
     Messages->>Messages: rate limit and validate session/scope/status
     Messages->>Task: submit task
-    Task->>Store: idempotency lookup and create task/run/user message
-    Task->>Projector: begin run
-    Projector->>Store: update task/session and append run event
+    Task->>Store: atomically admit or recover task, run, input and initial projections
+    Messages->>Store: claim pending dispatch before execution
 
     Messages->>Manager: obtain/register service
     Manager->>Service: stream_response
     Service->>Resolver: resolve scoped Agent, model, and Agent-owned MCP
     Service->>Store: obtain checkpointer and Store
-    Service->>Factory: assemble or reuse graph + create sandbox handle
+    Service->>Factory: assemble graph with its admitted sandbox
     Factory-->>Service: DeepAgentRuntime
     Service->>Graph: astream(thread_id, CognitionContext)
 
@@ -121,10 +120,7 @@ session, task, run, sequence, trace, and span correlation. The message table is
 a read projection; the LangGraph checkpoint remains authoritative conversation
 state.
 
-Native `SSEStream` uses a request-local circular buffer. A new request cannot
-read the previous request's buffer, so `Last-Event-ID` is not durable replay.
-Clients that need recovery should query persisted runs/events. A2A subscription
-uses durable task events and has stronger replay semantics.
+Reconnect with `GET /sessions/{session_id}/runs/{run_id}/events/stream` and the last observed durable sequence. Any authorized replica can read retained events. Transient token deltas belong to the original connection.
 
 ## A2A streaming task
 
@@ -220,10 +216,7 @@ process-local interruption. If an active run exists, the serving process asks
 terminal state. Persist-first ordering makes polling observe cancellation even
 if runtime interruption races or the process exits.
 
-Because abort handles are process-local, a request reaching another replica can
-persist the durable state without necessarily owning the live graph operation.
-Deployment design must distinguish durable cancellation intent from immediate
-same-process interruption.
+The executing worker monitors durable cancellation during silent execution and interrupts its local graph. A competing dispatch claim checks durable state before provider work.
 
 ## Configuration change
 
@@ -236,7 +229,6 @@ sequenceDiagram
     participant DB as config_entities/config_changes
     participant Notify as LISTEN/NOTIFY dispatcher
     participant Facade as DefaultConfigStore
-    participant Cache as Compiled graph cache
 
     Builder->>API: write definition
     API->>Registry: validate and upsert
@@ -248,14 +240,13 @@ sequenceDiagram
         Notify->>DB: mark globally processed
     end
     Facade->>Facade: evict eligible in-memory Agent entry
-    Note over Cache: No production subscriber currently invalidates<br/>the compiled graph cache
+    Note over Facade: New admissions read authoritative configuration
     API-->>Builder: response
 ```
 
 SQLite and memory registries do not currently call the created in-process
 dispatcher. PostgreSQL's shared `processed` flag also makes multi-worker
-delivery best effort rather than a guaranteed broadcast. These are tracked
-architecture gaps, not guarantees.
+delivery best effort rather than a guaranteed broadcast. New admissions read the registry even when a notification is missed.
 
 ## Code evidence
 

@@ -14,6 +14,7 @@ from server.app.agent.mcp_oauth_flow import (
     McpOAuthFlowView,
 )
 from server.app.api.dependencies import (
+    debit_runtime_request,
     get_config_store,
     get_mcp_oauth_flow_coordinator,
     get_scope_dep,
@@ -39,6 +40,7 @@ class McpOAuthAuthorizationResponse(BaseModel):
 @router.post(
     "/agents/{agent_name}/servers/{server_alias}/authorizations",
     response_model=McpOAuthAuthorizationResponse,
+    dependencies=[Depends(debit_runtime_request)],
 )
 async def begin_mcp_oauth_authorization(
     agent_name: str,
@@ -70,9 +72,10 @@ async def begin_mcp_oauth_authorization(
     return _response(view)
 
 
-@router.post("/callback", response_model=McpOAuthAuthorizationResponse)
+@router.post("/callback", response_model=McpOAuthAuthorizationResponse, dependencies=[Depends(debit_runtime_request)])
 async def complete_mcp_oauth_authorization(
     request: Request,
+    config_store: ConfigStore = Depends(get_config_store),  # noqa: B008
     scope: SessionScope = Depends(get_scope_dep),  # noqa: B008
     coordinator: McpOAuthFlowCoordinator = Depends(  # noqa: B008
         get_mcp_oauth_flow_coordinator
@@ -99,6 +102,7 @@ async def complete_mcp_oauth_authorization(
             code=code,
             state=state,
             effective_scope=scope.get_all(),
+            config_store=config_store,
         )
     except McpOAuthFlowError as exc:
         raise HTTPException(status_code=400, detail=exc.category) from exc
@@ -118,7 +122,7 @@ async def get_mcp_oauth_authorization(
 ) -> McpOAuthAuthorizationResponse:
     """Observe a transaction only inside its exact trusted scope."""
     try:
-        view = coordinator.get(flow_id=flow_id, effective_scope=scope.get_all())
+        view = await coordinator.get(flow_id=flow_id, effective_scope=scope.get_all())
     except McpOAuthFlowError as exc:
         raise HTTPException(status_code=404, detail=exc.category) from exc
     return _response(view)

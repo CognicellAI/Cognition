@@ -21,7 +21,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from server.app.agent.definition import AsyncSubagentConfig, ContextPolicy
+from server.app.agent.definition import AsyncSubagentConfig, ContextPolicy, SubagentDefinition
+from server.app.declarative import OutputFormat
 
 PROVIDER_TYPES = {
     "openai",
@@ -150,8 +151,8 @@ class ProviderConfig(BaseModel):
         if self.provider == "bedrock":
             if not self.region:
                 raise ValueError("bedrock providers require region")
-        elif self.region is not None:
-            raise ValueError("region is only valid for bedrock providers")
+        elif self.region is not None and self.provider != "google_vertexai":
+            raise ValueError("region is only valid for bedrock or Vertex AI providers")
 
         if self.role_arn is not None and self.provider != "bedrock":
             raise ValueError("role_arn is only valid for bedrock providers")
@@ -550,11 +551,11 @@ class GlobalAgentDefaults(BaseModel):
     """
 
     memory: list[str] = Field(default_factory=lambda: ["AGENTS.md"])
-    subagents: list[dict[str, Any]] = Field(default_factory=list)
+    subagents: list[SubagentDefinition] = Field(default_factory=list)
     async_subagents: list[AsyncSubagentConfig] = Field(default_factory=list)
     interrupt_on: dict[str, Any] = Field(default_factory=dict)
     permissions: list[dict[str, Any]] = Field(default_factory=list)
-    response_format: str | None = Field(default=None)
+    response_format: OutputFormat | None = Field(default=None)
     tool_token_limit_before_evict: int | None = Field(default=None, gt=0)
     context_policy: ContextPolicy | None = Field(default=None)
     recursion_limit: int = Field(default=1000, gt=0)

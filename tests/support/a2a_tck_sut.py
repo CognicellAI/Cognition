@@ -123,6 +123,7 @@ def create_app() -> FastAPI:
         {
             "COGNITION_LOCAL_WORKSPACE_ROOT": workspace,
             "COGNITION_SCOPE_KEYS": [],
+            "COGNITION_RATE_LIMIT_BURST": 10000,
         }
     )
 

@@ -1,17 +1,27 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import importlib
 import json
 import os
 import shlex
 import stat
-import subprocess
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
+
+if TYPE_CHECKING or __name__ != "__main__" and __package__:
+    from server.app.execution import sandbox_process, workspace_files
+else:
+    try:
+        sandbox_process = importlib.import_module("sandbox_process")
+        workspace_files = importlib.import_module("workspace_files")
+    except ModuleNotFoundError:
+        from server.app.execution import sandbox_process, workspace_files
 
 # The runtime listens on the same port configured in the Cognition
 # SandboxProfile. AWS Lambda MicroVM proxy auth controls access to this port.
@@ -56,7 +66,7 @@ def read_publication_file(path: str, max_bytes: int) -> bytes:
     if not 0 < max_bytes <= 10 * 1024 * 1024:
         raise ValueError("invalid publication limit")
     parts = path.split("/")
-    if not parts or any(part in {"", ".", ".."} for part in parts):
+    if not parts or any(part in {"", ".", "..", ".cognition"} for part in parts):
         raise ValueError("invalid publication path")
     directory = os.open(WORKSPACE_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -88,15 +98,6 @@ def _safe_workspace_path(raw_path: str | None) -> Path:
     return resolved
 
 
-def _trim_output(data: bytes) -> str:
-    """Decode command output and mark it when capture limits truncate it."""
-    truncated = data[:MAX_CAPTURE_BYTES]
-    text = truncated.decode("utf-8", errors="replace")
-    if len(data) > MAX_CAPTURE_BYTES:
-        text += "\n[truncated]"
-    return text
-
-
 class Handler(BaseHTTPRequestHandler):
     """Small JSON HTTP server implementing Cognition's sandbox protocol."""
 
@@ -117,7 +118,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_json(self) -> dict[str, Any]:
         content_length = int(self.headers.get("Content-Length", "0"))
-        if content_length > MAX_BODY_BYTES:
+        if not 0 <= content_length <= MAX_BODY_BYTES:
             raise ValueError("request body too large")
         if content_length == 0:
             return {}
@@ -141,7 +142,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/download":
             query = parse_qs(parsed.query)
-            self._handle_download({"path": query.get("path", [None])[0]})
+            try:
+                self._handle_download({"path": query.get("path", [None])[0]})
+            except (ValueError, OSError, TypeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request"})
             return
         if parsed.path in LIFECYCLE_HOOKS:
             self._send_json(HTTPStatus.OK, {"status": "ok", "hook": parsed.path})
@@ -157,18 +161,20 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
             if parsed.path == "/execute":
                 self._handle_execute(body)
+            elif parsed.path == "/workspace/files":
+                self._send_json(HTTPStatus.OK, workspace_files.operate(str(WORKSPACE_ROOT), body))
             elif parsed.path == "/upload":
                 self._handle_upload(body)
             elif parsed.path == "/download":
                 self._handle_download(body)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
-        except Exception as exc:
+        except (ValueError, OSError, TypeError, KeyError):
             # Cognition treats non-2xx responses as command-server failures. Keep
             # this response structured and token-free.
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
-                {"error": type(exc).__name__, "message": str(exc)},
+                {"error": "invalid_request"},
             )
 
     def _handle_execute(self, body: dict[str, Any]) -> None:
@@ -188,77 +194,38 @@ class Handler(BaseHTTPRequestHandler):
         cwd.mkdir(parents=True, exist_ok=True)
         timeout = float(body.get("timeout_seconds", body.get("timeout", 60)))
 
-        # Optional env values are trusted runtime input from Cognition, not model
-        # output. Builders who expose this server to other callers should add
-        # policy checks before accepting arbitrary env overrides.
-        extra_env = body.get("env", {})
-        if extra_env is not None and not isinstance(extra_env, dict):
-            raise ValueError("env must be an object")
-        env = os.environ.copy()
-        env.update({str(key): str(value) for key, value in (extra_env or {}).items()})
-
+        if body.get("env"):
+            raise ValueError("Command environment overrides unavailable")
         start = time.monotonic()
-        timed_out = False
-        try:
-            completed = subprocess.run(
-                argv,
-                cwd=str(cwd),
-                env=env,
-                capture_output=True,
-                timeout=timeout,
-                check=False,
-            )
-            exit_code = completed.returncode
-            stdout = completed.stdout
-            stderr = completed.stderr
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            exit_code = 124
-            stdout = exc.stdout or b""
-            stderr = (exc.stderr or b"") + b"\ncommand timed out"
-
-        self._send_json(
-            HTTPStatus.OK,
-            {
-                "exit_code": exit_code,
-                "stdout": _trim_output(stdout),
-                "stderr": _trim_output(stderr),
-                "timed_out": timed_out,
-                "duration_ms": int((time.monotonic() - start) * 1000),
-            },
-        )
+        result = asyncio.run(sandbox_process.run_command(argv, str(cwd), timeout, MAX_CAPTURE_BYTES))
+        result["duration_ms"] = int((time.monotonic() - start) * 1000)
+        self._send_json(HTTPStatus.OK, result)
 
     def _handle_upload(self, body: dict[str, Any]) -> None:
         # Uploads are relative to WORKSPACE_ROOT. Cognition sends base64 so binary
         # files round-trip without JSON encoding loss.
-        destination = _safe_workspace_path(str(body.get("path", "")))
-        destination.parent.mkdir(parents=True, exist_ok=True)
-
+        path = str(body.get("path", ""))
         if "content_base64" in body:
             raw = base64.b64decode(str(body["content_base64"]), validate=True)
-        elif "content" in body:
-            raw = str(body["content"]).encode(str(body.get("encoding", "utf-8")))
         else:
-            raise ValueError("content_base64 or content is required")
-
-        destination.write_bytes(raw)
-        self._send_json(
-            HTTPStatus.OK,
-            {"status": "ok", "path": str(destination.relative_to(WORKSPACE_ROOT)), "bytes": len(raw)},
-        )
+            raw = body["content"].encode("utf-8")
+        parts = workspace_files.components(str(WORKSPACE_ROOT), path)
+        if not parts:
+            raise ValueError("Filename required")
+        with workspace_files.open_directory(str(WORKSPACE_ROOT), parts[:-1], create=True) as parent:
+            workspace_files.publish(parent, parts[-1], raw, exclusive=False)
+        self._send_json(HTTPStatus.OK, {"status": "ok", "path": path, "bytes": len(raw)})
 
     def _handle_download(self, body: dict[str, Any]) -> None:
         # Downloads return base64 for exact binary preservation. Cognition decodes
         # this into Deep Agents file download responses.
-        source = _safe_workspace_path(str(body.get("path", "")))
-        if "max_bytes" in body:
-            raw = read_publication_file(str(body.get("path", "")), int(body["max_bytes"]))
-        else:
-            raw = source.read_bytes()
+        path = str(body.get("path", ""))
+        maximum = int(body.get("max_bytes", workspace_files.FILE_LIMIT))
+        raw = read_publication_file(path, maximum)
         self._send_json(
             HTTPStatus.OK,
             {
-                "path": str(source.relative_to(WORKSPACE_ROOT)),
+                "path": path,
                 "bytes": len(raw),
                 "content_base64": base64.b64encode(raw).decode("ascii"),
             },

@@ -350,3 +350,50 @@ def test_tool_visibility_leaves_allowed_model_tools() -> None:
         return updated.tools
 
     assert middleware.wrap_model_call(request, handler) == [_plain_tool]
+
+
+async def test_declared_and_framework_children_inherit_and_narrow_tool_policy(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from server.app.agent.cognition_agent import CognitionAgentParams, create_cognition_agent
+    from server.app.agent.definition import SubagentDefinition
+    from server.app.llm.mock import MockLLM
+    from server.app.settings import Settings
+
+    graph = MagicMock()
+    monkeypatch.setattr("server.app.agent.cognition_agent.create_deep_agent", graph)
+    child = SubagentDefinition.model_validate({
+        "name": "reader", "description": "Read", "system_prompt": "Read",
+        "config": {"excluded_tools": ["extra"], "blocked_tools": ["secondary"]},
+    })
+    await create_cognition_agent(CognitionAgentParams(
+        project_path=tmp_path, model=MockLLM(), system_prompt="Help", subagents=[child],
+        settings=Settings.model_validate({"unsafe_local_execution": True, "sandbox_backend": "local"}),
+        excluded_tools=["private"], blocked_tools=["restricted"],
+    ))
+    children = {spec["name"]: spec for spec in graph.call_args.kwargs["subagents"]}
+    assert set(children) == {"reader", "general-purpose"}
+    for name, spec in children.items():
+        policy = {type(middleware): middleware for middleware in spec["middleware"]}
+        tools = [_NamedTool(tool) for tool in ("public", "private", "extra")]
+        visible = policy[ToolVisibilityMiddleware].wrap_model_call(_ModelRequest(tools), lambda request: request.tools)
+        assert [tool.name for tool in visible] == (["public"] if name == "reader" else ["public", "extra"])
+        context = _Runtime(CognitionContext.from_scope({"tenant": "assigned"}, session_id="owned"), {})
+        request = _Request({"name": "public", "id": "id", "args": {"command": "read", "session_id": "provided"}}, _Tool(), context)
+        calls = []
+
+        async def record(actual):
+            calls.append(actual.tool_call["args"])
+            return "ok"
+
+        async def validate(actual):
+            return await policy[ToolArgumentValidationMiddleware].awrap_tool_call(actual, record)
+
+        assert await policy[TrustedRuntimeContextMiddleware].awrap_tool_call(request, validate) == "ok"
+        assert calls[0]["session_id"] == "owned" and calls[0]["effective_scope"] == {"tenant": "assigned"}
+        invalid = request.override(tool_call={**request.tool_call, "args": {}})
+        assert (await policy[TrustedRuntimeContextMiddleware].awrap_tool_call(invalid, validate)).status == "error"
+        for blocked in (["restricted", "secondary"] if name == "reader" else ["restricted"]):
+            denied = request.override(tool_call={**request.tool_call, "name": blocked})
+            assert (await policy[ToolSecurityMiddleware].awrap_tool_call(denied, record)).status == "error"
+        assert len(calls) == 1

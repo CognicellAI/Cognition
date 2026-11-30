@@ -154,6 +154,7 @@ class TestCognitionKubernetesSandboxBackendTerminate:
     def test_terminate_delegates(self, tmp_path):
         backend = CognitionKubernetesSandboxBackend(root_dir=tmp_path)
         mock_inner = MagicMock()
+        mock_inner.runtime_metadata = {"teardown_status": "complete"}
         backend._backend = mock_inner
 
         backend.terminate()

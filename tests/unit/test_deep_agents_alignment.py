@@ -21,23 +21,24 @@ from server.app.settings import Settings
 
 
 class TestResponseFormatResolution:
-    def test_resolves_dotted_path_to_class(self) -> None:
-        resolved = _resolve_response_format("tests.fixtures.schemas.CodeReviewResult")
-        assert resolved is not None
-        assert resolved.__name__ == "CodeReviewResult"
+    def test_resolves_inline_schema(self) -> None:
+        schema = {"type": "object", "title": "Review"}
+        assert _resolve_response_format(schema) == schema
+
+    def test_rejects_unregistered_name(self) -> None:
+        with pytest.raises(ValueError, match="Unknown registered output schema"):
+            _resolve_response_format("fixture.UnregisteredSchema")
 
 
 class TestMiddlewareResolution:
-    def test_resolves_summarization_tool_named_middleware(self) -> None:
-        sentinel = object()
-        with patch(
-            "deepagents.middleware.summarization.create_summarization_tool_middleware",
-            return_value=sentinel,
-        ) as factory:
-            result = _resolve_middleware({"name": "summarization_tool", "model": "gpt-4o"})
+    def test_resolves_named_retry_middleware(self) -> None:
+        from langchain.agents.middleware import ToolRetryMiddleware
 
-        assert result is sentinel
-        factory.assert_called_once_with(model="gpt-4o")
+        assert isinstance(_resolve_middleware("tool_retry"), ToolRetryMiddleware)
+
+    def test_rejects_unknown_middleware(self) -> None:
+        with pytest.raises(ValueError, match="Unknown declarative middleware"):
+            _resolve_middleware({"name": "fixture.UnregisteredMiddleware"})
 
 
 class TestTodoStreamingTranslation:
@@ -154,9 +155,10 @@ class TestProviderModelPlumbing:
         settings.bedrock_role_arn = None
         resolver = RuntimeResolver(config_store=None, settings=settings)
 
-        with patch(
-            "server.app.agent.resolver.init_chat_model", return_value=MagicMock()
-        ) as init_model:
+        import httpx
+        with httpx.Client() as http, patch("server.app.agent.resolver.init_chat_model") as init_model:
+            init_model.return_value.root_client._client = http
+            init_model.return_value.root_async_client._client = http
             resolver.build_model(
                 provider="openai",
                 model_id="gpt-4o",

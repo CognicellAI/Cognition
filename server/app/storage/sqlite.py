@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from copy import copy
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -94,6 +97,29 @@ class SqliteStorageBackend:
             workspace=str(self.workspace_path),
         )
 
+    _transaction_connection: aiosqlite.Connection | None = None
+
+    @asynccontextmanager
+    async def _connection(self, *, immediate: bool = False) -> AsyncIterator[aiosqlite.Connection]:
+        if self._transaction_connection is not None:
+            yield self._transaction_connection
+            return
+        async with aiosqlite.connect(self.db_path) as connection:
+            if immediate:
+                await connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            await connection.commit()
+
+    @asynccontextmanager
+    async def transaction(self, scope: dict[str, str]) -> AsyncIterator[SqliteStorageBackend]:
+        if self._transaction_connection is not None:
+            yield self
+            return
+        async with self._connection(immediate=True) as connection:
+            view = copy(self)
+            view._transaction_connection = connection
+            yield view
+
     async def initialize(self) -> None:
         """Initialize the database schema from centralized schema definitions."""
         from sqlalchemy import create_engine
@@ -115,7 +141,7 @@ class SqliteStorageBackend:
             db_path=str(self.db_path),
         )
 
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             async with db.execute("PRAGMA table_info(sessions)") as cursor:
                 session_columns = {str(row[1]) async for row in cursor}
             if "metadata" not in session_columns:
@@ -142,7 +168,6 @@ class SqliteStorageBackend:
                 "CREATE INDEX IF NOT EXISTS idx_runtime_tasks_scope_page "
                 "ON runtime_tasks(agent_name, scope_key, created_at, id)"
             )
-            await db.commit()
 
         logger.info(
             "SQLite storage initialized",
@@ -166,6 +191,8 @@ class SqliteStorageBackend:
         scopes: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
         workspace_path: str | None = None,
+        idempotency_key: str | None = None,
+        request_digest: str | None = None,
     ) -> Session:
         """Create a new session."""
         session = make_session(
@@ -195,14 +222,14 @@ class SqliteStorageBackend:
         metadata_json = json.dumps(metadata or {})
 
         try:
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._connection() as db:
                 await db.execute(
                     """
                     INSERT INTO sessions (
                         id, workspace_path, title, thread_id, status,
                         config, scopes, scope_key, metadata, message_count, agent_name,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        created_at, updated_at, idempotency_key, request_digest
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         session.id,
@@ -218,9 +245,10 @@ class SqliteStorageBackend:
                         session.agent_name,
                         session.created_at,
                         session.updated_at,
+                        idempotency_key,
+                        request_digest,
                     ),
                 )
-                await db.commit()
         except sqlite3.IntegrityError as exc:
             raise SessionAlreadyExistsError(session_id) from exc
 
@@ -232,13 +260,27 @@ class SqliteStorageBackend:
 
         return session
 
+    async def get_session_by_idempotency_key(
+        self, scope: dict[str, str], key: str
+    ) -> tuple[Session, str | None] | None:
+        async with self._connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM sessions WHERE scope_key = ? AND idempotency_key = ?",
+                (effective_scope_key(scope), key),
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row is not None:
+                    return self._row_to_session(row), row["request_digest"]
+        return None
+
     async def get_session(
         self,
         session_id: str,
         effective_scope: dict[str, str] | None = None,
     ) -> Session | None:
         """Get a session only at the exact effective scope."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 "SELECT * FROM sessions WHERE id = ? AND scope_key = ?",
@@ -260,7 +302,7 @@ class SqliteStorageBackend:
     ) -> list[Session]:
         """List all sessions."""
         sessions = []
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             query = "SELECT * FROM sessions"
             exact_scope = filter_scopes or {}
@@ -352,12 +394,11 @@ class SqliteStorageBackend:
 
         params.extend([session_id, effective_scope_key(effective_scope)])
 
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             cursor = await db.execute(
                 f"UPDATE sessions SET {', '.join(updates)} WHERE id = ? AND scope_key = ? AND status != 'expired'",
                 params,
             )
-            await db.commit()
             if cursor.rowcount == 0:
                 return None
 
@@ -371,7 +412,7 @@ class SqliteStorageBackend:
     ) -> None:
         """Update the message count for a session."""
         now = now_utc_iso()
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             await db.execute(
                 """
                 UPDATE sessions SET message_count = ?, updated_at = ?
@@ -379,7 +420,6 @@ class SqliteStorageBackend:
                 """,
                 (count, now, session_id, effective_scope_key(effective_scope)),
             )
-            await db.commit()
 
     async def delete_session(
         self,
@@ -387,12 +427,11 @@ class SqliteStorageBackend:
         effective_scope: dict[str, str] | None = None,
     ) -> bool:
         """Delete a session only at the exact effective scope."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             cursor = await db.execute(
                 "DELETE FROM sessions WHERE id = ? AND scope_key = ?",
                 (session_id, effective_scope_key(effective_scope)),
             )
-            await db.commit()
             if cursor.rowcount > 0:
                 logger.info(
                     "Session deleted",
@@ -409,7 +448,7 @@ class SqliteStorageBackend:
         from server.app.storage.retention import validate_retention_scan
 
         validate_retention_scan(before, limit)
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             rows = await (await db.execute(
                 "SELECT * FROM sessions WHERE julianday(updated_at) <= julianday(?) AND id > ? "
@@ -422,9 +461,8 @@ class SqliteStorageBackend:
         self, session_id: str, scope: dict[str, str], before: str
     ) -> Session | None:
         """Serialize expiry with task/run admission using the SQLite write lock."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection(immediate=True) as db:
             db.row_factory = aiosqlite.Row
-            await db.execute("BEGIN IMMEDIATE")
             row = await (await db.execute(
                 "UPDATE sessions SET status='expired' WHERE id=? AND scope_key=? "
                 "AND julianday(updated_at)<=julianday(?) "
@@ -440,14 +478,12 @@ class SqliteStorageBackend:
                 "AND other.id!=sessions.id) RETURNING *",
                 (session_id, effective_scope_key(scope), before, before, before, before),
             )).fetchone()
-            await db.commit()
         return self._row_to_session(row) if row is not None else None
 
     async def purge_retention_session(self, session_id: str, scope: dict[str, str]) -> bool:
         """Delete operational rows only after a successful retention claim."""
         scope_key = effective_scope_key(scope)
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+        async with self._connection(immediate=True) as db:
             row = await (await db.execute(
                 "SELECT id FROM sessions WHERE id=? AND scope_key=? AND status='expired'",
                 (session_id, scope_key),
@@ -459,7 +495,6 @@ class SqliteStorageBackend:
                                  (session_id, scope_key))
             await db.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
             await db.execute("DELETE FROM sessions WHERE id=? AND scope_key=?", (session_id, scope_key))
-            await db.commit()
         return True
 
     @staticmethod
@@ -503,8 +538,7 @@ class SqliteStorageBackend:
         )
         now = message.created_at.isoformat()
 
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+        async with self._connection(immediate=True) as db:
             await self._assert_session_writable(db, session_id, effective_scope)
             await db.execute(
                 """
@@ -529,7 +563,6 @@ class SqliteStorageBackend:
                     json.dumps(metadata) if metadata else None,
                 ),
             )
-            await db.commit()
 
         logger.debug(
             "Message created",
@@ -545,7 +578,7 @@ class SqliteStorageBackend:
         effective_scope: dict[str, str] | None = None,
     ) -> Message | None:
         """Get a message after an exact-scoped session join."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 """
@@ -572,7 +605,7 @@ class SqliteStorageBackend:
         if await self.get_session(session_id, effective_scope) is None:
             return [], 0
 
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
 
             # Get total count
@@ -609,7 +642,7 @@ class SqliteStorageBackend:
         messages: list[Message] = []
         if await self.get_session(session_id, effective_scope) is None:
             return messages
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 """
@@ -637,8 +670,7 @@ class SqliteStorageBackend:
 
         projected_messages = project_checkpoint_messages(session_id, checkpoint_messages)
 
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+        async with self._connection(immediate=True) as db:
             try:
                 await self._assert_session_writable(db, session_id, effective_scope)
             except ValueError:
@@ -685,7 +717,6 @@ class SqliteStorageBackend:
                     effective_scope_key(effective_scope),
                 ),
             )
-            await db.commit()
 
         return len(projected_messages)
 
@@ -697,12 +728,11 @@ class SqliteStorageBackend:
         """Delete all messages for a session."""
         if await self.get_session(session_id, effective_scope) is None:
             return 0
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             cursor = await db.execute(
                 "DELETE FROM messages WHERE session_id = ?",
                 (session_id,),
             )
-            await db.commit()
             deleted = int(cursor.rowcount)
 
             if deleted > 0:
@@ -736,8 +766,7 @@ class SqliteStorageBackend:
             idempotency_key=idempotency_key,
             metadata=metadata,
         )
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+        async with self._connection(immediate=True) as db:
             await self._assert_session_writable(db, session_id, effective_scope)
             await db.execute(
                 """
@@ -764,7 +793,6 @@ class SqliteStorageBackend:
                     task.updated_at,
                 ),
             )
-            await db.commit()
         return task
 
     async def get_task(
@@ -779,7 +807,7 @@ class SqliteStorageBackend:
         if agent_name is not None:
             query += " AND agent_name = ?"
             params.append(agent_name)
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(query, params) as cursor:
                 row = await cursor.fetchone()
@@ -795,7 +823,7 @@ class SqliteStorageBackend:
         idempotency_key: str,
     ) -> RuntimeTask | None:
         """Get a task by its exact agent/scope idempotency namespace."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 """
@@ -838,7 +866,7 @@ class SqliteStorageBackend:
         page_size = max(1, min(limit, 1000))
         query += " ORDER BY created_at DESC, id DESC LIMIT ?"
         params.append(page_size + 1)
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(query, params) as db_cursor:
                 rows = await db_cursor.fetchall()
@@ -889,7 +917,7 @@ class SqliteStorageBackend:
         updates.append("updated_at = ?")
         params.append(now_utc_iso())
         params.extend([task_id, effective_scope_key(effective_scope), current.status.value])
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             cursor_result = await db.execute(
                 f"""
                 UPDATE runtime_tasks SET {", ".join(updates)}
@@ -897,7 +925,6 @@ class SqliteStorageBackend:
                 """,
                 params,
             )
-            await db.commit()
         if cursor_result.rowcount != 1:
             return None
         return await self.get_task(task_id, effective_scope)
@@ -908,7 +935,7 @@ class SqliteStorageBackend:
         if current is None or not TaskStatus.is_terminal(current.status):
             return False
         scope_key = effective_scope_key(effective_scope)
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             await db.execute(
                 "DELETE FROM session_events WHERE task_id = ? AND scope_key = ?",
                 (task_id, scope_key),
@@ -925,7 +952,6 @@ class SqliteStorageBackend:
                 "DELETE FROM runtime_tasks WHERE id = ? AND scope_key = ?",
                 (task_id, scope_key),
             )
-            await db.commit()
         return bool(cursor.rowcount == 1)
 
     async def create_run(
@@ -968,8 +994,7 @@ class SqliteStorageBackend:
             last_activity_at=now,
             task_id=task_id,
         )
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+        async with self._connection(immediate=True) as db:
             await self._assert_session_writable(db, session_id, effective_scope)
             await db.execute(
                 """
@@ -1006,7 +1031,6 @@ class SqliteStorageBackend:
                     run.updated_at,
                 ),
             )
-            await db.commit()
         return run
 
     async def get_run(
@@ -1015,7 +1039,7 @@ class SqliteStorageBackend:
         effective_scope: dict[str, str] | None = None,
     ) -> SessionRun | None:
         """Get a run by ID only at the exact scope."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 "SELECT * FROM session_runs WHERE id = ? AND scope_key = ?",
@@ -1035,7 +1059,7 @@ class SqliteStorageBackend:
         effective_scope: dict[str, str] | None = None,
     ) -> SessionRun | None:
         """Get an existing run by session and idempotency key."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 """
@@ -1058,7 +1082,7 @@ class SqliteStorageBackend:
     ) -> list[SessionRun]:
         """List runs for a session, newest first."""
         runs = []
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 """
@@ -1087,7 +1111,7 @@ class SqliteStorageBackend:
             RunStatus.ABORTING.value,
         )
         placeholders = ", ".join("?" for _ in active_statuses)
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 f"""
@@ -1155,8 +1179,7 @@ class SqliteStorageBackend:
         updates.append("updated_at = ?")
         params.append(now)
         params.extend([run_id, effective_scope_key(effective_scope)])
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+        async with self._connection(immediate=True) as db:
             try:
                 await self._assert_session_writable(db, run.session_id, effective_scope)
             except ValueError:
@@ -1165,7 +1188,6 @@ class SqliteStorageBackend:
                 f"UPDATE session_runs SET {', '.join(updates)} WHERE id = ? AND scope_key = ?",
                 params,
             )
-            await db.commit()
         return await self.get_run(run_id, effective_scope)
 
     async def append_event(
@@ -1187,8 +1209,7 @@ class SqliteStorageBackend:
             task_id = run.task_id if run is not None else None
         if await self.get_run(run_id, effective_scope) is None:
             raise ValueError("Run not found at exact event scope")
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+        async with self._connection(immediate=True) as db:
             await self._assert_session_writable(db, session_id, effective_scope)
             async with db.execute(
                 """
@@ -1267,7 +1288,6 @@ class SqliteStorageBackend:
                     effective_scope_key(effective_scope),
                 ),
             )
-            await db.commit()
         return event
 
     async def list_events(
@@ -1303,7 +1323,7 @@ class SqliteStorageBackend:
         params.append(limit)
 
         events = []
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connection() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(query, params) as cursor:
                 async for row in cursor:
@@ -1348,7 +1368,7 @@ class SqliteStorageBackend:
     async def health_check(self) -> dict[str, Any]:
         """Check backend health status."""
         try:
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._connection() as db:
                 await db.execute("SELECT 1")
             return {
                 "status": "healthy",

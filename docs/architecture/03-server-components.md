@@ -64,13 +64,11 @@ C4Component
 6. Create `RuntimeResolver`, config-change dispatcher, session manager, and
    `SessionAgentManager`.
 7. Mount the A2A adapter when enabled.
-8. Create `ModelCatalog`, validate Kubernetes sandbox settings, and start file
-   watchers.
+8. Create `ModelCatalog` and validate Kubernetes sandbox prerequisites.
 9. Initialize tracing, metrics, and rate limiting. Trace pipelines can route
    OTLP to an external collector and onward to MLflow.
 
-Shutdown reverses process-owned resources: watcher, rate limiter, dispatcher,
-and storage connections.
+Shutdown reverses process-owned resources: rate limiter, dispatcher, config registry, artifact store and storage connections.
 
 Dependency functions in `server/app/api/dependencies.py` expose objects created
 during lifespan. They are process globals populated once at startup rather than
@@ -132,12 +130,12 @@ authentication remains at trusted ingress.
 | Process-local | Durable or reconstructable |
 | --- | --- |
 | Dependency references | Sessions and messages |
-| Compiled Agent graph cache | Runtime tasks and run attempts |
+| Live Agent graph | Runtime tasks and run attempts |
 | Active abort handles | Append-only runtime events |
 | Active sandbox registry and quota counters | Artifacts |
-| SSE replay buffer | LangGraph checkpoints and Store |
-| In-memory rate-limiter buckets | Dynamic configuration and change records |
-| File watcher | Runtime state recoverable through polling/replay |
+| Transient token stream | LangGraph checkpoints and Store |
+| Memory and SQLite rate-limit buckets | Dynamic configuration and change records |
+| Model catalog | PostgreSQL budgets and retained lifecycle events |
 
 This split matters for multi-replica deployment. A reconnect may reach another
 process, so durable task/run/event state is the recovery source; process-local

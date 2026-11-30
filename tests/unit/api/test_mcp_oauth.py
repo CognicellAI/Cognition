@@ -40,7 +40,7 @@ class _ConfigStore:
 
 class _Coordinator:
     def __init__(self) -> None:
-        self.completed = None
+        self.completed: dict | None = None
 
     async def begin(self, **kwargs):
         return McpOAuthFlowView(
@@ -54,7 +54,7 @@ class _Coordinator:
         self.completed = kwargs
         return McpOAuthFlowView(flow_id="flow-id", status="authorized")
 
-    def get(self, **kwargs):
+    async def get(self, **kwargs):
         return McpOAuthFlowView(flow_id=kwargs["flow_id"], status="authorization_required")
 
 
@@ -94,6 +94,8 @@ def test_callback_accepts_code_only_in_body_and_never_returns_it() -> None:
     assert response.status_code == 200
     assert response.json()["status"] == "authorized"
     assert "provider-authorization-code" not in response.text
+    assert coordinator.completed is not None
+    assert isinstance(coordinator.completed.pop("config_store"), _ConfigStore)
     assert coordinator.completed == {
         "code": "provider-authorization-code",
         "state": "opaque-state",

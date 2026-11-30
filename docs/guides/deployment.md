@@ -307,7 +307,7 @@ Never put API keys in YAML config files. Use:
 
 ### Deployment
 
-The Cognition container is stateless (all state in PostgreSQL). Use a standard `Deployment` with horizontal scaling:
+Start with one replica. PostgreSQL holds relational runtime state. Sandbox handles and in-flight response streams have process-local owners. Qualify the selected execution backend before scaling.
 
 ```yaml
 apiVersion: apps/v1
@@ -315,7 +315,7 @@ kind: Deployment
 metadata:
   name: cognition
 spec:
-  replicas: 3
+  replicas: 1
   template:
     spec:
       containers:
@@ -457,3 +457,50 @@ scrape_configs:
 3. Rolling restart: `docker-compose up -d --no-deps cognition`
 
 The `StorageBackend.initialize()` call at startup is idempotent — it is safe to run against an existing database.
+
+## Runtime hardening branch cutover
+
+The implementation branch starts from `f096674`. Treat one replica as the chart default. Explicit replica and autoscaler settings override it. Use PostgreSQL for shared runtime state. The shared PostgreSQL profile covers admission, abort, event replay, OAuth and budgets. Sandbox leases and compute quotas retain process-local ownership. Configure one replica for workloads requiring continuous ownership across turns.
+
+### Database and session recovery
+
+Stop writers, drain pending OAuth callbacks, and take a restorable database backup together with the deployment configuration and MCP OAuth encryption key. Run `alembic -c server/alembic.ini upgrade head` once using the runtime environment and its database URL. Start the new writers after the migration succeeds.
+
+- Revision 008 backfills session keys from legacy metadata and reports conflicting session and run IDs before installing uniqueness constraints. Inspect the reported records with their owners before retry. Legacy requests lack a body digest. A retry of a legacy session key can recover the original session for the same Agent. New session requests also compare the immutable request digest.
+- Revision 009 adds token buckets. On PostgreSQL, replicas debit the same table using database time. Configure the same rate, burst and bucket ceiling on every replica. Database failure stops protected requests. SQLite and memory keep process-local budgets.
+- Revision 010 adds expiring OAuth handoffs. All replicas need the same encryption key, redirect URI and MCP grants. A callback consumes its state once within the initiating scope. An `exchange_uncertain` result can indicate a lost response from the token endpoint. After expiry, begin fresh authorization. Avoid retrying that exchange. Terminal handoffs retain a status projection until expiry.
+- Revision 011 checks that each checkpoint thread has a unique session owner. Old checkpoint IDs remain usable under their original owner. Graph Store writes use a reserved `cognition-scope-v1` namespace. Unattributed legacy Store entries stay outside the graph view. Verify the owner before copying any required entries into its new namespace. Back up Store and checkpoint tables before cutover and halt on an ambiguous owner.
+- For rollback after new writes, stop writers and restore the coordinated snapshot. A schema downgrade alone cannot reinstate consumed authorization codes, request digests or a prior representation of new Store writes. Schema migration does not reverse external provider side effects.
+
+### Runtime authority and limits
+
+Provision grants through protected deployment settings. `COGNITION_PROVIDER_BINDINGS` maps a provider ID to its provider, models, exact effective base URL, credential environment name, region, role and scope. An empty scope grants across scopes. Use a distinct entry for each authorized combination. A builder can select a single-model binding by provider ID. `COGNITION_MCP_BINDINGS` admits a server URL, authentication mode and credential or workload profile together. Enable MCP outbound transport and its origin separately. For MCP OAuth, list exact metadata, registration, authorization and exchange routes in `oauth_endpoints` when an origin hosts multiple services. Use `oauth_origins` only when granting every route at the origin. Keep the protected resource URL exact. Revocation takes effect when the runtime loads the new deployment settings.
+
+Configure `COGNITION_RATE_LIMIT_PER_MINUTE`, `COGNITION_RATE_LIMIT_BURST` and `COGNITION_RATE_LIMIT_MAX_BUCKETS`. Native session creation and message submission, A2A send, provider probes and OAuth initiation/callback each debit one token from the same trusted-scope budget. An unscoped installation has one shared budget. Strip caller-supplied scope headers at ingress and inject verified values. A depleted budget returns a retry interval in seconds. A new scope at capacity must wait for an existing bucket to refill.
+
+Native clients can read `GET /sessions/{session_id}/runs/{run_id}/events/stream` with `Last-Event-ID` or `after_sequence`. The header takes precedence. The cursor is an exclusive durable session sequence. Select `builder` or `end_user` visibility. The read returns retained records and closes when the terminal attempt is drained. Transient token frames from the sending connection have no durable cursor. After retention removes the run the read returns 404.
+
+The process probe at `/health` reports `active_sessions: null`. Use `/ready` for storage readiness. The installed wheel provides `cognition`, `cognition-server` and `cognition-cli`. Replace the old `cognition-client` entry with `cognition-cli`. Deploy file-owned configuration through the application deployment, and restart after changing file defaults.
+
+Run `COGNITION_DATABASE_URL=... cognition config-preflight` against an existing database with the proposed deployment grants before cutover. The command uses a read-only transaction. The base wheel supports SQLite. Install the `deploy` extra for PostgreSQL. Exit status 2 means the inspection could not run. It lists record references and incompatible fields. Exit status 1 means review is required. Register the intended binding and republish mutable definitions before resuming affected work.
+
+
+The chart defaults to one replica, the Kubernetes sandbox backend and an externally supplied Secret named `cognition-db-credentials` with a PostgreSQL URI in key `uri`. Configure `config.providerBindings`, `config.asyncDelegateBindings`, `config.sandbox.bindings` and `config.mcp.bindings` through operator-controlled values. For local development with trusted shell execution, select `config.sandbox.backend=local` and `config.sandbox.allowUnsafeLocalExecution=true` together. Scope headers must originate from authenticated ingress.
+
+New native and A2A attempts expose `metadata.dispatch_status` on the run record. A committed `pending` attempt has accepted its input and still needs an execution claim. A `claimed` attempt may have contacted its provider. If its worker exits, inspect the original attempt by its IDs, cancel or abort it, and submit fresh work with a new idempotency key after checking external side effects. Cancellation fences a delayed dispatch. Retrying the original request recovers the existing attempt.
+
+
+### Upgrading clients, images and Helm values
+
+| Existing selection | Replacement |
+| --- | --- |
+| Serialized middleware class or response type | A supported middleware name with typed options, a bounded inline object schema, or a schema in `COGNITION_REGISTERED_RESPONSE_FORMATS` |
+| Prompt filename or MLflow reference in a builder request | A key in `COGNITION_REGISTERED_FILE_PROMPTS` or `COGNITION_REGISTERED_MLFLOW_PROMPTS`. Mount operator-owned file prompts under the server workspace's `.cognition/prompts/`. |
+| API update or rollback of deployment files | Deploy the desired files and restart. Change builder defaults through exact-scoped `/config/defaults/provider` or `/config/defaults/agent`. |
+| `config.agent.skills` or `config.skillSources` | Populate `.cognition/skills/<name>/SKILL.md` through the deployed workspace or chart `config.skills`. Remove retired selectors before rendering. |
+| Raw scope selectors on sandbox resources | Select sandbox pods with `cognition.io/sandbox=true` and correlate the claim with `cognition.io/assignment`. Reserve the router and server pod labels for the corresponding workloads. |
+| Standalone embedded runtime | Pass a trusted model object or select an admitted model. Supply owned config and artifact stores and call `await runtime.aclose()` when finished. Scoped embedded threads use a digest of scope and logical thread ID. Review ownership before moving old embedded checkpoints. |
+
+An API-key binding without a credential source supplies a nonsecret placeholder for key-based SDKs. A real credential requires its environment name in the grant. Vertex AI uses deployment ADC, `COGNITION_VERTEX_PROJECT` and the granted region. A remote async delegate requires its exact URL, graph ID and SDK credential source in `COGNITION_ASYNC_DELEGATE_BINDINGS`. Remote executor authorization belongs to that deployment. Cognition supports local middleware inheritance for synchronous children. Give remote graphs only the capabilities their own execution policy permits.
+
+The packaged default Lambda MicroVM command server and Kubernetes sandbox serve structured file operations at `/workspace/files`. Rebuild custom MicroVM images against this protocol and provision a newly admitted profile digest before cutover. Run `examples/aws-lambda-microvm-default-runtime/scripts/package-runtime.sh` to include the shared process and file helpers. The HTTP capture limit and provider-confirmed retirement apply to command deadlines. An unavailable provider can leave teardown pending. Keep the reservation and reconcile its observed state before replacement.

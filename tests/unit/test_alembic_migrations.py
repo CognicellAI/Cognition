@@ -58,7 +58,7 @@ async def test_alembic_upgrade_head_creates_runtime_task_schema(tmp_path: Path) 
             artifact_columns = {str(row[1]) async for row in cursor}
 
     assert version is not None
-    assert version[0] == "007"
+    assert version[0] == "011"
     assert "runtime_tasks" in tables
     assert "task_id" in run_columns
     assert {"scope_key", "agent_revision", "runtime_manifest", "manifest_digest"} <= run_columns
@@ -313,7 +313,7 @@ async def test_v013_migration_backfills_scope_keys_and_manifests(
         ) as cursor:
             config_row = await cursor.fetchone()
 
-    assert version == ("007",)
+    assert version == ("011",)
     assert session_scope_key == (expected_scope_key,)
     assert run_row == (
         expected_scope_key,
@@ -469,7 +469,7 @@ async def test_v014_migration_normalizes_persisted_agent_definitions(
         ).fetchone()
 
     assert version is not None
-    assert version[0] == "007"
+    assert version[0] == "011"
     assert json.loads(rows["rc4-agent"]["definition"]) == expected_rc4
     assert rows["rc4-agent"]["revision"] == 5
     assert rows["rc4-agent"]["definition_digest"] == canonical_json_digest(expected_rc4)
@@ -528,3 +528,45 @@ async def test_v014_migration_normalizes_persisted_agent_definitions(
             )
         }
     assert rerun_rows == before_rerun
+
+
+async def test_config_preflight_reports_legacy_fields_without_modifying_history(tmp_path):
+    from server.app.settings import Settings
+    from server.app.storage.config_preflight import inspect_configuration
+
+    database = tmp_path / "preflight.db"
+    code, output = await _run_alembic(database, "upgrade", "head")
+    assert code == 0, output
+    records = [
+        ("agent", "legacy", {}, {"name": "legacy", "system_prompt": "sensitive-fixture", "middleware": ["legacy.Extension"]}),
+        ("agent", "__defaults__", {}, {"recursion_limit": 321}),
+        ("provider", "model", {"org": "one"}, {"id": "model", "provider": "mock", "model": "fixture"}),
+        ("provider", "model", {"team": "red"}, {"id": "model", "provider": "mock", "model": "fixture"}),
+    ]
+    async with aiosqlite.connect(database) as db:
+        for kind, name, scope, value in records:
+            await db.execute(
+                "INSERT INTO config_entities(entity_type,name,scope,scope_key,definition,revision,definition_digest,source)"
+                " VALUES(?,?,?,?,?,1,?,'api')",
+                (kind, name, json.dumps(scope), effective_scope_key(scope), json.dumps(value), canonical_json_digest(value)),
+            )
+        await db.commit()
+        before = await db.execute_fetchall("SELECT * FROM config_entities ORDER BY id")
+        findings = await inspect_configuration(f"sqlite:///{database}", Settings())
+        assert await db.execute_fetchall("SELECT * FROM config_entities ORDER BY id") == before
+    assert {row["field"] for row in findings} == {"middleware", "ambiguous_scope"}
+    assert [row["record"] for row in findings if row["field"] == "ambiguous_scope"] == ["model@3", "model@4"]
+    assert "sensitive-fixture" not in repr(findings)
+
+
+def test_preflight_database_failure_preserves_driver_credentials():
+    from typer.testing import CliRunner
+
+    from server.app.cli import app
+
+    result = CliRunner().invoke(
+        app, ["config-preflight", "--database-url", "unknown://user:secret-fixture@db/runtime"]
+    )
+    assert result.exit_code == 2
+    assert "Could not inspect configuration" in result.output
+    assert "secret-fixture" not in result.output

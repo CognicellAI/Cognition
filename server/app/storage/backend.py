@@ -18,6 +18,7 @@ rebuilt after an interrupted write path.
 
 from __future__ import annotations
 
+from contextlib import AbstractAsyncContextManager
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -49,6 +50,8 @@ class SessionStore(Protocol):
         scopes: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
         workspace_path: str | None = None,
+        idempotency_key: str | None = None,
+        request_digest: str | None = None,
     ) -> Session:
         """Create a new session.
 
@@ -62,6 +65,12 @@ class SessionStore(Protocol):
         Returns:
             The created Session object.
         """
+        ...
+
+    async def get_session_by_idempotency_key(
+        self, scope: dict[str, str], key: str
+    ) -> tuple[Session, str | None] | None:
+        """Look up the original session and immutable request digest at exact scope."""
         ...
 
     async def get_session(
@@ -473,6 +482,10 @@ class StorageBackend(Protocol):
     """
 
     # Session operations
+    def transaction(self, scope: dict[str, str]) -> AbstractAsyncContextManager[StorageBackend]:
+        """Bind related operations to a single transaction at the trusted scope."""
+        ...
+
     async def create_session(
         self,
         session_id: str,
@@ -483,8 +496,16 @@ class StorageBackend(Protocol):
         scopes: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
         workspace_path: str | None = None,
+        idempotency_key: str | None = None,
+        request_digest: str | None = None,
     ) -> Session:
         """Create a new session."""
+        ...
+
+    async def get_session_by_idempotency_key(
+        self, scope: dict[str, str], key: str
+    ) -> tuple[Session, str | None] | None:
+        """Look up the original session and immutable request digest at exact scope."""
         ...
 
     async def get_session(

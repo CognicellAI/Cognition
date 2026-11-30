@@ -86,6 +86,7 @@ class TestCreateAgentRuntimeRecursionLimit:
             patch("server.app.agent.runtime.create_storage_backend") as mock_storage,
             patch("server.app.agent.runtime.create_cognition_agent", new_callable=AsyncMock),
         ):
+            mock_storage.return_value.initialize = AsyncMock()
             mock_storage.return_value.get_checkpointer = AsyncMock(return_value=MagicMock())
 
             from server.app.agent.runtime import create_agent_runtime
@@ -94,7 +95,7 @@ class TestCreateAgentRuntimeRecursionLimit:
                 definition=definition,
                 workspace_path="/tmp/workspace",
                 thread_id="thread-001",
-                settings=mock_settings,
+                settings=mock_settings, model=MagicMock(),
             )
 
         _, kwargs = mock_runtime_cls.call_args
@@ -119,6 +120,7 @@ class TestCreateAgentRuntimeRecursionLimit:
             patch("server.app.agent.runtime.create_storage_backend") as mock_storage,
             patch("server.app.agent.runtime.create_cognition_agent", new_callable=AsyncMock),
         ):
+            mock_storage.return_value.initialize = AsyncMock()
             mock_storage.return_value.get_checkpointer = AsyncMock(return_value=MagicMock())
 
             from server.app.agent.runtime import create_agent_runtime
@@ -127,7 +129,7 @@ class TestCreateAgentRuntimeRecursionLimit:
                 definition=definition,
                 workspace_path="/tmp/workspace",
                 thread_id="thread-001",
-                settings=mock_settings,
+                settings=mock_settings, model=MagicMock(),
             )
 
         _, kwargs = mock_runtime_cls.call_args
@@ -273,3 +275,32 @@ class TestMemoryStorageBackendMerge:
 
         assert updated is not None
         assert updated.config.max_tokens == 8192
+
+
+async def test_embedded_turn_uses_declared_model_and_exact_scope(tmp_path):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from server.app.agent.runtime import DoneEvent, ErrorEvent, create_agent_runtime
+    from server.app.settings import Settings
+    from server.app.storage.artifact_store import MemoryArtifactStore
+    from server.app.storage.config_registry import MemoryConfigRegistry
+    from server.app.storage.config_store import DefaultConfigStore
+
+    settings = Settings.model_validate({"unsafe_local_execution": True, "sandbox_backend": "local"})
+    definition = AgentDefinition(name="inline", system_prompt="Respond briefly.",
+                                 config=AgentConfig(provider="mock", model="fixture", blocked_tools=["execute"]))
+    shared = InMemorySaver()
+    config = DefaultConfigStore(MemoryConfigRegistry(), workspace_path=tmp_path)
+    owners = []
+    for name in ("one", "two"):
+        runtime = await create_agent_runtime(definition, tmp_path, thread_id="same", scope={"team": name},
+            settings=settings, config_store=config, artifact_store=MemoryArtifactStore(), checkpointer=shared)
+        try:
+            events = [event async for event in runtime.astream_events("hello")]
+            assert any(isinstance(event, DoneEvent) for event in events)
+            assert not any(isinstance(event, ErrorEvent) for event in events)
+            owners.append(runtime._thread_id)
+        finally:
+            await runtime.aclose()
+    assert owners[0] != owners[1]
+    assert all(list(shared.list({"configurable": {"thread_id": owner}})) for owner in owners)

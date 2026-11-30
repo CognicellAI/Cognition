@@ -23,6 +23,7 @@ from sqlalchemy import (
     Boolean,
     Column,
     DateTime,
+    Float,
     Index,
     Integer,
     MetaData,
@@ -82,6 +83,22 @@ mcp_oauth_state_table = Table(
     ),
 )
 
+mcp_handoffs = Table(
+    "mcp_oauth_handoffs", metadata,
+    Column("flow_id", String(64), primary_key=True),
+    Column("scope_key", String(64), nullable=False),
+    Column("partition_key", String(64), nullable=False),
+    Column("state_hash", String(64), unique=True),
+    Column("status", String(32), nullable=False),
+    Column("expires", Float, nullable=False),
+    Column("ciphertext", Text),
+)
+_active_handoff = mcp_handoffs.c.status.in_(("pending", "authorization_required", "exchange_uncertain"))
+Index("uq_live_handoff", mcp_handoffs.c.partition_key, unique=True,
+      postgresql_where=_active_handoff, sqlite_where=_active_handoff)
+Index("idx_handoff_expiry", mcp_handoffs.c.expires)
+
+
 # Freshness-qualified MCP discovery observations. Scope values are represented
 # only by the same canonical digest used by other exact-scope runtime tables.
 mcp_readiness_table = Table(
@@ -113,6 +130,16 @@ Index(
     mcp_readiness_table.c.agent_revision,
 )
 
+rate_budgets_table = Table(
+    "rate_budgets", metadata,
+    Column("subject", String(64), primary_key=True),
+    Column("tokens", Float, nullable=False),
+    Column("debited_at", Float, nullable=False),
+    Column("replenished_at", Float, nullable=False),
+)
+Index("idx_rate_budgets_replenished", rate_budgets_table.c.replenished_at)
+
+
 # Sessions table - stores conversation session metadata
 sessions_table = Table(
     "sessions",
@@ -120,6 +147,8 @@ sessions_table = Table(
     Column("id", String(36), primary_key=True),
     Column("workspace_path", Text, nullable=False),
     Column("title", Text),
+    Column("idempotency_key", String(200)),
+    Column("request_digest", String(64)),
     Column("thread_id", String(36), nullable=False),
     Column("status", String(20), nullable=False),
     Column(
@@ -147,6 +176,9 @@ sessions_table = Table(
         onupdate=func.now(),
     ),
 )
+
+Index("uq_checkpoint_owner", sessions_table.c.thread_id, unique=True)
+Index("uq_session_request", sessions_table.c.scope_key, sessions_table.c.idempotency_key, unique=True)
 
 # Index on workspace_path for session listing by workspace
 Index("idx_sessions_workspace", sessions_table.c.workspace_path)
@@ -291,6 +323,16 @@ Index(
     session_runs_table.c.session_id,
     session_runs_table.c.idempotency_key,
 )
+
+
+_foreground = session_runs_table.c.status.in_(
+    ("queued", "starting", "active", "waiting_for_approval", "stalled", "aborting")
+)
+Index(
+    "uq_run_foreground", session_runs_table.c.session_id,
+    unique=True, sqlite_where=_foreground, postgresql_where=_foreground,
+)
+Index("uq_run_request", session_runs_table.c.session_id, session_runs_table.c.idempotency_key, unique=True)
 
 
 # Append-only runtime events used by builders and observability integrations.

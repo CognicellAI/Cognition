@@ -69,6 +69,7 @@ from server.app.agent.task_runtime import (
     SubscribeTask,
 )
 from server.app.exceptions import (
+    RateLimitError,
     RuntimeTaskNotCancelableError,
     RuntimeTaskNotFoundError,
 )
@@ -87,6 +88,7 @@ from server.app.protocols.a2a.task_store import (
     CognitionTaskStore,
     effective_scope_from_context,
 )
+from server.app.rate_limiter import RateLimitConfig, RateLimiter, budget_key
 
 CURRENT_A2A_VERSION = "1.0"
 
@@ -577,6 +579,7 @@ async def mount_a2a_routes(
     artifact_store: ArtifactStore | None = None,
     message_id_idempotency: bool = True,
     card_security: A2ACardSecurity | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> None:
     """Mount A2A protocol routes on the FastAPI app.
 
@@ -587,6 +590,11 @@ async def mount_a2a_routes(
     Both resolve agents at request time. No restart needed when agents
     are created or have ``a2a.exposed`` toggled.
     """
+    limiter = rate_limiter or RateLimiter(RateLimitConfig(
+        requests_per_minute=settings.rate_limit_per_minute,
+        burst_size=settings.rate_limit_burst,
+        max_buckets=settings.rate_limit_max_buckets,
+    ), getattr(store, "debit_rate_budget", None))
     scope_keys = list(settings.scope_keys)
     scoping_enabled = bool(getattr(settings, "scoping_enabled", False))
     if card_security is None:
@@ -775,16 +783,6 @@ async def mount_a2a_routes(
         agent_name = request.path_params.get("agent_name", "")
         scope = _extract_scope(dict(request.headers), scope_keys)
 
-        # Look up agent at request time
-        agent = await config_store.get_agent_definition(agent_name, scope=scope or None)
-        if agent is None or not agent.a2a.exposed or agent.mode == "subagent" or agent.hidden:
-            return JSONResponse(
-                {"error": "Agent not found"},
-                status_code=404,
-            )
-
-        await retention.maybe_cleanup(agent.name, scope or {})
-
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != (
             "application/json"
         ):
@@ -808,6 +806,23 @@ async def mount_a2a_routes(
         if not isinstance(payload, dict):
             return _jsonrpc_error_response(None, -32600, "Invalid request")
         operation = payload.get("method")
+        if operation in ("SendMessage", "SendStreamingMessage"):
+            try:
+                await limiter.check_rate_limit(budget_key(scope or {}))
+            except RateLimitError as exc:
+                response = _jsonrpc_error_response(payload.get("id"), -32000, "Rate limit exceeded")
+                response.headers["Retry-After"] = str(exc.retry_after)
+                return response
+        # Look up agent at request time
+        agent = await config_store.get_agent_definition(agent_name, scope=scope or None)
+        if agent is None or not agent.a2a.exposed or agent.mode == "subagent" or agent.hidden:
+            return JSONResponse(
+                {"error": "Agent not found"},
+                status_code=404,
+            )
+
+        await retention.maybe_cleanup(agent.name, scope or {})
+
         known_operations = {
             "SendMessage",
             "SendStreamingMessage",

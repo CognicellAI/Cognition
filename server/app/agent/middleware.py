@@ -60,7 +60,7 @@ def _trusted_context_values(runtime: Any) -> dict[str, Any]:
     return {
         "session_id": _context_value(context, "session_id") or configurable.get("session_id"),
         "thread_id": thread_id,
-        "run_id": config.get("run_id") or configurable.get("run_id") or thread_id,
+        "run_id": _context_value(context, "run_id") or configurable.get("run_id") or config.get("run_id"),
         "agent_name": _context_value(context, "agent_name") or configurable.get("agent_name"),
         "effective_scope": dict(effective_scope),
         "scope": dict(effective_scope),
@@ -216,8 +216,8 @@ class TrustedRuntimeContextMiddleware(AgentMiddleware):
             for field in sorted(target_fields)
             if field in trusted_values and trusted_values[field] is not None
         }
-        if not injected:
-            return await handler(request)
+        if target_fields.difference(injected):
+            raise ValueError("Required trusted tool context is unavailable")
 
         original_model_fields = sorted(set(args).intersection(injected))
         sanitized_call = {

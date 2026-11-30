@@ -2,11 +2,30 @@
 
 **Status:** Proposal and design history index
 **Audience:** Maintainers, deployment operators, and builders  
-**Last reviewed:** 2026-11-25
+**Last reviewed:** 2026-11-28
 
 Proposals record design intent and alternatives. The [architecture](../architecture/index.md)
 and [decision records](../architecture/decisions/index.md) describe the current
 system and its governing decisions.
+
+## Active proposals
+
+| Proposal | Status | Purpose |
+| --- | --- | --- |
+| [Runtime Config Trust and Egress Hardening](runtime-config-trust-and-egress-hardening.md) | Implementing | Delegate typed capabilities, bind credentials to destinations and scope, and enforce exact-scope writes |
+| [Subagent and Sandbox Boundary Hardening](subagent-and-sandbox-boundary-hardening.md) | Implementing | Preserve delegated restrictions and verify deadlines, file confinement, release, and scoped state |
+| [Unified Persistence and Transactional Lifecycle](unified-persistence-and-transactional-lifecycle.md) | Implementing | Admit and transition runs atomically, recover idempotent retries, and migrate existing data safely |
+| [Multi-Replica Coordination and Rate Limiting](multi-replica-coordination-and-rate-limiting.md) | Implementing | Verify OAuth handoffs, native reconnect, cancellation, config visibility, and bounded budgets across processes |
+| [Layer Boundaries and Legacy Surface Pruning](layer-boundaries-and-legacy-surface-pruning.md) | Implementing | Share lifecycle operations across adapters, retire unused surfaces, and verify release artifacts |
+
+## Hardening implementation order
+
+The original findings share the Cognition source baseline `f5a3901`. The acceptance tests on each page describe proposed release evidence. The integration branch was implemented against a later main revision. See the runtime hardening entry in `ROADMAP.md` for qualification results and the [operator cutover](../guides/deployment.md#runtime-hardening-branch-cutover) for deployment requirements.
+
+1. **Configuration authority.** Close host-code resolution, global mutations, and unsafe credential/destination selection first. Ship the compatibility preflight with the new declarative contract. Child policy propagation and remote delegation admission can land with this work.
+2. **Lifecycle correctness.** Deliver atomic run admission, transitions, and scoped idempotency on SQLite and PostgreSQL. Agree on upgrade behavior for conflicting legacy data before enabling constraints. This supplies the durable outcomes used by both protocol adapters.
+3. **Replica and sandbox acceptance.** Exercise two independent processes against PostgreSQL and verify each isolated execution backend. Sandbox deadline and file-safety fixes can proceed independently of replicated OAuth and SSE work. Publish supported topology and backend guarantees from those results.
+4. **Release cleanup.** Extract shared operations and add characterization tests as the first three steps touch code. Finish removal of unused surfaces and verify the installed wheel, chart profiles, and prior-release database upgrade before advertising the new contracts.
 
 ## Historical proposals
 

@@ -37,7 +37,7 @@ class TestSessionStateMachine:
             resp2 = await client.post(
                 f"{server}/sessions",
                 json={
-                    "title": "idempotent-test-2",
+                    "title": "idempotent-test",
                     "agent_name": "default",
                     "idempotency_key": key,
                 },
@@ -46,6 +46,13 @@ class TestSessionStateMachine:
             assert resp2.status_code in {200, 201}
             assert resp2.json()["id"] == session_id
             assert resp2.json()["idempotency_key"] == key
+
+            conflict = await client.post(
+                f"{server}/sessions",
+                json={"title": "changed", "agent_name": "default", "idempotency_key": key},
+                headers=scope_headers,
+            )
+            assert conflict.status_code == 409
 
     async def test_status_progression_to_idle_after_completed_run(
         self, server: str, scope_headers: dict[str, str]

@@ -116,7 +116,7 @@ class TestRateLimiter:
             await started_limiter.check_rate_limit("client1")
 
         assert exc_info.value.code.value == "rate_limited"
-        assert exc_info.value.details["resource"] == "client1"
+        assert exc_info.value.details["resource"] == "runtime requests"
 
     async def test_different_keys_independent(self, started_limiter):
         """Test that different rate limit keys are independent."""
@@ -138,7 +138,7 @@ class TestRateLimiter:
             await started_limiter.check_rate_limit("client1")
 
         error = exc_info.value
-        assert error.details["resource"] == "client1"
+        assert error.details["resource"] == "runtime requests"
         assert error.details["limit"] == 60
         assert error.details["window_seconds"] == 60
 

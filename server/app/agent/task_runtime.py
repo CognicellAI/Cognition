@@ -8,7 +8,8 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from server.app.agent.runtime_manifest import resolve_runtime_manifest
@@ -38,6 +39,7 @@ from server.app.observability import (
 from server.app.runtime_projection import ActiveRunConflictError, RuntimeProjectionService
 from server.app.settings import get_settings
 from server.app.storage.backend import StorageBackend
+from server.app.storage.common import canonical_json_digest
 from server.app.storage.config_store import ConfigStore, get_default_config_store
 from server.app.telemetry import operation
 
@@ -58,6 +60,7 @@ class SubmitTask:
     parent_message_id: str | None = None
     workspace_path: str | None = None
     session_config: SessionConfig = field(default_factory=SessionConfig)
+    input_message: TaskInput | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     task_id: str | None = None
 
@@ -74,6 +77,7 @@ class ContinueTask:
     message_id: str | None = None
     parent_message_id: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    input_message: TaskInput | None = None
 
 
 @dataclass(frozen=True)
@@ -143,11 +147,31 @@ class TaskInputPart:
 
 
 @dataclass(frozen=True)
+class TaskInput:
+    message_id: str
+    parts: Sequence[TaskInputPart]
+    metadata: dict[str, Any]
+    extensions: Sequence[str]
+    reference_task_ids: Sequence[str]
+
+
+@dataclass(frozen=True)
 class TaskPage:
     """Cursor page of durable runtime tasks."""
 
     tasks: list[RuntimeTask]
     next_cursor: str | None
+
+
+def _admission_digest(command: SubmitTask | ContinueTask) -> str:
+    data = asdict(command)
+    if command.input_message is None:
+        data.pop("input_message", None)
+    if isinstance(command, SubmitTask):
+        data["session_config"] = command.session_config.model_dump(mode="json")
+        # Adapters may allocate a fresh candidate ID before checking for a retry.
+        data.pop("task_id", None)
+    return canonical_json_digest(data)
 
 
 AbortExecution = Callable[[str, str], Awaitable[bool]]
@@ -175,8 +199,20 @@ class AgentTaskRuntime:
         self._config_store = config_store or get_default_config_store()
         self.projection = RuntimeProjectionService(store)
 
+    def _using_store(self, store: StorageBackend) -> AgentTaskRuntime:
+        runtime = copy(self)
+        runtime._store = store
+        runtime.projection = RuntimeProjectionService(store)
+        return runtime
+
     async def submit(self, command: SubmitTask) -> TaskExecution:
         """Create or idempotently recover a new task execution."""
+        async with self._store.transaction(command.effective_scope) as store:
+            runtime = self._using_store(store)
+            execution = await runtime._submit(command)
+            return await runtime._accept_parts(execution, command.input_message)
+
+    async def _submit(self, command: SubmitTask) -> TaskExecution:
         with operation("cognition.task.admission"):
             scope = dict(command.effective_scope)
             if command.idempotency_key:
@@ -186,6 +222,9 @@ class AgentTaskRuntime:
                     command.idempotency_key,
                 )
                 if existing is not None:
+                    previous = existing.metadata.get("admission_digest")
+                    if previous and previous != _admission_digest(command):
+                        raise RuntimeTaskConflictError("Idempotency key already used for a different request")
                     return await self._execution_for_existing(existing)
 
             context_id = command.context_id or str(uuid.uuid4())
@@ -221,7 +260,7 @@ class AgentTaskRuntime:
                 agent_name=command.agent_name,
                 effective_scope=scope,
                 idempotency_key=command.idempotency_key,
-                metadata=dict(command.metadata),
+                metadata={**command.metadata, "admission_digest": _admission_digest(command)},
             )
             return await self._begin_execution(
                 task,
@@ -235,6 +274,12 @@ class AgentTaskRuntime:
 
     async def continue_task(self, command: ContinueTask) -> TaskExecution:
         """Create a new attempt under an input/auth-interrupted task."""
+        async with self._store.transaction(command.effective_scope) as store:
+            runtime = self._using_store(store)
+            execution = await runtime._continue_task(command)
+            return await runtime._accept_parts(execution, command.input_message)
+
+    async def _continue_task(self, command: ContinueTask) -> TaskExecution:
         with operation("cognition.task.admission"):
             task = await self._require_task(
                 command.task_id,
@@ -248,6 +293,9 @@ class AgentTaskRuntime:
                     task.effective_scope,
                 )
                 if existing_run is not None:
+                    previous = existing_run.metadata.get("continuation_digest")
+                    if existing_run.task_id != task.id or (previous and previous != _admission_digest(command)):
+                        raise RuntimeTaskConflictError("Idempotency key already used for a different request")
                     user_message = await self._message_for_run(task, existing_run)
                     session = await self._require_context(task)
                     return TaskExecution(task, session, existing_run, user_message, reused=True)
@@ -275,7 +323,7 @@ class AgentTaskRuntime:
                 message_id=command.message_id,
                 parent_message_id=command.parent_message_id,
                 idempotency_key=command.idempotency_key,
-                metadata=command.metadata,
+                metadata={**command.metadata, "continuation_digest": _admission_digest(command)},
                 parent_run_id=task.last_run_id,
             )
 
@@ -306,6 +354,15 @@ class AgentTaskRuntime:
         abort_execution: AbortExecution | None = None,
     ) -> RuntimeTask:
         """Persist cancellation before requesting process-local interruption."""
+        async with self._store.transaction(command.effective_scope) as store:
+            runtime = self._using_store(store)
+            canceled = await runtime._cancel(command)
+            run = await runtime._current_run(canceled)
+        if run is not None and run.status == RunStatus.ABORTED and abort_execution is not None:
+            await abort_execution(run.session_id, run.thread_id)
+        return canceled
+
+    async def _cancel(self, command: CancelTask) -> RuntimeTask:
         task = await self._require_task(
             command.task_id,
             command.agent_name,
@@ -335,8 +392,6 @@ class AgentTaskRuntime:
 
         run = await self._current_run(canceled)
         if run is not None and not RunStatus.is_terminal(run.status):
-            if abort_execution is not None:
-                await abort_execution(run.session_id, run.thread_id)
             await self.projection.transition_run(
                 run,
                 RunStatus.ABORTED,
@@ -602,17 +657,12 @@ class AgentTaskRuntime:
             )
         return updated
 
-    async def persist_input_parts(
-        self,
-        execution: TaskExecution,
-        parts: Sequence[TaskInputPart],
-        *,
-        message_id: str,
-        message_metadata: dict[str, Any] | None = None,
-        message_extensions: Sequence[str] = (),
-        reference_task_ids: Sequence[str] = (),
-    ) -> RuntimeTask:
-        """Persist lossless input Parts under the execution's exact scope."""
+    async def _accept_parts(self, execution: TaskExecution, message: TaskInput | None) -> TaskExecution:
+        if message is None or execution.reused:
+            return execution
+        parts = message.parts
+        message_id, message_metadata = message.message_id, message.metadata
+        message_extensions, reference_task_ids = message.extensions, message.reference_task_ids
         current = await self._require_task(
             execution.task.id,
             execution.task.agent_name,
@@ -661,6 +711,16 @@ class AgentTaskRuntime:
                 task_id=current.id,
             )
 
+        await self.projection.append_event(
+            execution.run,
+            "part.input.persisted",
+            payload={"count": len(parts)},
+            visibility="internal",
+        )
+        return TaskExecution(updated, execution.session, execution.run, execution.user_message)
+
+    async def materialize_input_artifacts(self, execution: TaskExecution, parts: Sequence[TaskInputPart]) -> None:
+        """Publish input file artifacts after the relational admission transaction commits."""
         if self._artifact_store is not None:
             from server.app.storage.config_models import ArtifactDefinition
 
@@ -681,13 +741,7 @@ class AgentTaskRuntime:
                         source="api",
                     )
                 )
-        await self.projection.append_event(
-            execution.run,
-            "part.input.persisted",
-            payload={"count": len(parts)},
-            visibility="internal",
-        )
-        return updated
+
 
     async def _begin_execution(
         self,
@@ -715,7 +769,7 @@ class AgentTaskRuntime:
                 session=session,
                 effective_scope=task.effective_scope,
                 idempotency_key=idempotency_key,
-                metadata={**metadata, "task_id": task.id},
+                metadata={**metadata, "task_id": task.id, "dispatch_status": "pending"},
                 task_id=task.id,
                 parent_run_id=parent_run_id,
                 agent_revision=manifest.agent_revision,
@@ -757,7 +811,8 @@ class AgentTaskRuntime:
         return TaskExecution(current, session, run, user_message)
 
     async def _execution_for_existing(self, task: RuntimeTask) -> TaskExecution:
-        run = await self._current_run(task)
+        runs = await self._store.list_runs(task.session_id, task.effective_scope)
+        run = next((r for r in reversed(runs) if r.task_id == task.id and r.parent_run_id is None), None)
         if run is None:
             raise RuntimeTaskConflictError(
                 f"Idempotent task '{task.id}' has no execution attempt",

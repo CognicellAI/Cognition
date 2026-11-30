@@ -53,87 +53,108 @@ class RuntimeProjectionService:
     ) -> SessionRun:
         """Create or reuse a durable active run for a session."""
         scope = session.scopes if effective_scope is None else effective_scope
-        with observability_context(
-            session_id=session.id,
-            thread_id=session.thread_id,
-            task_id=task_id,
-            scope_keys=sorted(scope),
-            agent_revision=agent_revision,
-            manifest_digest=manifest_digest,
-        ):
-            add_span_event(
-                "cognition.run.begin",
-                {
-                    "session.id": session.id,
-                    "cognition.thread.id": session.thread_id,
-                    "cognition.scope.keys": ",".join(sorted(scope)),
-                },
-            )
-            span_trace_id, _span_id = current_trace_context()
-            if idempotency_key:
-                existing = await self.store.get_run_by_idempotency_key(
-                    session.id,
-                    idempotency_key,
-                    scope,
-                )
-                if existing is not None:
-                    return existing
-
-            active = await self.store.get_active_run(session.id, scope)
-            if active is not None:
-                raise ActiveRunConflictError(active)
-
-            run = await self.store.create_run(
-                run_id=str(uuid.uuid4()),
+        async with self.store.transaction(scope) as store:
+            current_session = await store.get_session(session.id, scope)
+            if current_session is None or current_session.agent_name != session.agent_name:
+                raise ValueError("Session unavailable at exact scope")
+            session = current_session
+            projection = RuntimeProjectionService(store)
+            with observability_context(
                 session_id=session.id,
                 thread_id=session.thread_id,
-                status=RunStatus.ACTIVE,
-                effective_scope=scope,
-                idempotency_key=idempotency_key,
-                trace_id=trace_id or span_trace_id,
-                metadata=metadata,
                 task_id=task_id,
-                parent_run_id=parent_run_id,
+                scope_keys=sorted(scope),
                 agent_revision=agent_revision,
-                runtime_manifest=runtime_manifest,
                 manifest_digest=manifest_digest,
-            )
-            if task_id is not None:
-                task = await self.store.get_task(task_id, scope)
-                if task is None:
-                    raise ValueError(f"Runtime task not found for run: {task_id}")
-                linked = await self.store.update_task(
-                    task_id,
-                    scope,
-                    expected_statuses={
-                        TaskStatus.SUBMITTED,
-                        TaskStatus.WORKING,
-                        TaskStatus.INPUT_REQUIRED,
-                        TaskStatus.AUTH_REQUIRED,
+            ):
+                add_span_event(
+                    "cognition.run.begin",
+                    {
+                        "session.id": session.id,
+                        "cognition.thread.id": session.thread_id,
+                        "cognition.scope.keys": ",".join(sorted(scope)),
                     },
-                    status=TaskStatus.WORKING,
-                    current_run_id=run.id,
-                    last_run_id=run.id,
                 )
-                if linked is None:
-                    raise ActiveRunConflictError(run)
-            await self.store.update_session(
-                session_id=session.id,
-                status=SessionStatus.ACTIVE.value,
-                metadata={
-                    **session.metadata,
-                    "active_run_id": run.id,
-                    "latest_run_id": run.id,
-                    "last_activity_at": run.last_activity_at or run.created_at,
-                },
-                effective_scope=scope,
-            )
-            await self.append_event(
-                run,
-                "run.started",
-                payload={"status": RunStatus.ACTIVE.value},
-            )
-            return run
+                span_trace_id, _span_id = current_trace_context()
+                if idempotency_key:
+                    existing = await store.get_run_by_idempotency_key(
+                        session.id,
+                        idempotency_key,
+                        scope,
+                    )
+                    if existing is not None:
+                        return existing
+
+                active = await store.get_active_run(session.id, scope)
+                if active is not None:
+                    raise ActiveRunConflictError(active)
+
+                run = await store.create_run(
+                    run_id=str(uuid.uuid4()),
+                    session_id=session.id,
+                    thread_id=session.thread_id,
+                    status=RunStatus.ACTIVE,
+                    effective_scope=scope,
+                    idempotency_key=idempotency_key,
+                    trace_id=trace_id or span_trace_id,
+                    metadata=metadata,
+                    task_id=task_id,
+                    parent_run_id=parent_run_id,
+                    agent_revision=agent_revision,
+                    runtime_manifest=runtime_manifest,
+                    manifest_digest=manifest_digest,
+                )
+                if task_id is not None:
+                    task = await store.get_task(task_id, scope)
+                    if task is None:
+                        raise ValueError(f"Runtime task not found for run: {task_id}")
+                    linked = await store.update_task(
+                        task_id,
+                        scope,
+                        expected_statuses={
+                            TaskStatus.SUBMITTED,
+                            TaskStatus.WORKING,
+                            TaskStatus.INPUT_REQUIRED,
+                            TaskStatus.AUTH_REQUIRED,
+                        },
+                        status=TaskStatus.WORKING,
+                        current_run_id=run.id,
+                        last_run_id=run.id,
+                    )
+                    if linked is None:
+                        raise ActiveRunConflictError(run)
+                await store.update_session(
+                    session_id=session.id,
+                    status=SessionStatus.ACTIVE.value,
+                    metadata={
+                        **session.metadata,
+                        "active_run_id": run.id,
+                        "latest_run_id": run.id,
+                        "last_activity_at": run.last_activity_at or run.created_at,
+                    },
+                    effective_scope=scope,
+                )
+                await projection.append_event(
+                    run,
+                    "run.started",
+                    payload={"status": RunStatus.ACTIVE.value},
+                )
+                return run
+
+    async def claim_dispatch(self, run: SessionRun) -> bool:
+        """Fence execution against cancellation and a competing dispatch of an admitted attempt."""
+        async with self.store.transaction(run.effective_scope) as store:
+            current = await store.get_run(run.id, run.effective_scope)
+            if current is None or current.status != RunStatus.ACTIVE:
+                return False
+            state = current.metadata.get("dispatch_status")
+            if state is None:
+                return True  # Pre-cutover attempts use their original owner.
+            if state != "pending":
+                return False
+            updated = await store.update_run(run.id, effective_scope=run.effective_scope,
+                metadata={**current.metadata, "dispatch_status": "claimed"})
+            return updated is not None
 
     async def append_event(
         self,
@@ -204,92 +225,114 @@ class RuntimeProjectionService:
         session_status: SessionStatus | None = None,
     ) -> tuple[SessionRun, SessionEvent]:
         """Transition a run and return the durable transition event."""
-        with observability_context(
-            **_runtime_context_fields(
-                run,
-                run_status=status.value,
-                error_code=error_code,
-            )
-        ):
-            add_span_event(
-                "cognition.run.transition",
-                _runtime_attributes(
+        async with self.store.transaction(run.effective_scope) as store:
+            projection = RuntimeProjectionService(store)
+            with observability_context(
+                **_runtime_context_fields(
                     run,
-                    {
-                        "cognition.run_status": status.value,
-                        "cognition.error_code": error_code or "",
-                    },
-                ),
-            )
-            effective_status = status
-            task_status = _task_status_for_run(status)
-            if run.task_id is not None and task_status is not None:
-                current_task = await self.store.get_task(run.task_id, run.effective_scope)
-                if current_task is not None and current_task.status != task_status:
-                    updated_task = await self.store.update_task(
-                        run.task_id,
-                        run.effective_scope,
-                        expected_statuses={current_task.status},
-                        status=task_status,
-                        current_run_id=run.id,
-                        last_run_id=run.id,
-                        status_reason=reason,
+                    run_status=status.value,
+                    error_code=error_code,
+                )
+            ):
+                add_span_event(
+                    "cognition.run.transition",
+                    _runtime_attributes(
+                        run,
+                        {
+                            "cognition.run_status": status.value,
+                            "cognition.error_code": error_code or "",
+                        },
+                    ),
+                )
+                current = await store.get_run(run.id, run.effective_scope)
+                if current is None:
+                    raise ValueError("Run unavailable at exact scope")
+                if current.status == status or RunStatus.is_terminal(current.status):
+                    # A late completion after cancellation observes the committed
+                    # terminal winner, including its original durable event.
+                    events = await store.list_events(
+                        current.session_id, run_id=current.id, event_type=f"run.{current.status.value}",
+                        effective_scope=current.effective_scope, limit=1,
                     )
-                    if updated_task is None:
-                        winner = await self.store.get_task(run.task_id, run.effective_scope)
-                        if winner is not None and TaskStatus.is_terminal(winner.status):
-                            effective_status = _run_status_for_task(winner.status)
+                    if events:
+                        return current, events[0]
+                    if RunStatus.is_terminal(current.status):
+                        raise ValueError("Terminal run has no matching transition event")
+                if current.status != run.status:
+                    raise ActiveRunConflictError(current)
+                effective_status = status
+                task_status = _task_status_for_run(status)
+                if run.task_id is not None and task_status is not None:
+                    current_task = await store.get_task(run.task_id, run.effective_scope)
+                    if current_task is not None and current_task.current_run_id not in {None, run.id}:
+                        raise ActiveRunConflictError(current)
+                    if current_task is not None and TaskStatus.is_terminal(current_task.status):
+                        effective_status = _run_status_for_task(current_task.status)
+                    elif current_task is not None and current_task.status != task_status:
+                        updated_task = await store.update_task(
+                            run.task_id,
+                            run.effective_scope,
+                            expected_statuses={current_task.status},
+                            status=task_status,
+                            current_run_id=run.id,
+                            last_run_id=run.id,
+                            status_reason=reason,
+                        )
+                        if updated_task is None:
+                            winner = await store.get_task(run.task_id, run.effective_scope)
+                            if winner is not None and TaskStatus.is_terminal(winner.status):
+                                effective_status = _run_status_for_task(winner.status)
 
-            updated = await self.store.update_run(
-                run.id,
-                status=effective_status,
-                error_code=error_code,
-                status_reason=reason,
-                effective_scope=run.effective_scope,
-            )
-            if updated is None:
-                updated = run
-            event_type = f"run.{effective_status.value}"
-            event = await self.append_event(
-                updated,
-                event_type,
-                payload={
-                    "status": effective_status.value,
-                    "reason": reason,
-                    "error_code": error_code,
-                },
-            )
+                updated = await store.update_run(
+                    run.id,
+                    status=effective_status,
+                    error_code=error_code,
+                    status_reason=reason,
+                    effective_scope=run.effective_scope,
+                )
+                if updated is None:
+                    raise ValueError("Run unavailable at exact scope")
+                event_type = f"run.{effective_status.value}"
+                event = await projection.append_event(
+                    updated,
+                    event_type,
+                    payload={
+                        "status": effective_status.value,
+                        "reason": reason,
+                        "error_code": error_code,
+                    },
+                )
 
-            session = await self.store.get_session(
-                run.session_id,
-                run.effective_scope,
-            )
-            metadata = dict(session.metadata) if session is not None else {}
-            metadata.update(
-                {
-                    "latest_run_id": run.id,
-                    "latest_event_type": event.event_type,
-                    "last_activity_at": event.created_at,
-                }
-            )
-            if RunStatus.is_terminal(effective_status):
-                if metadata.get("active_run_id") == run.id:
-                    metadata.pop("active_run_id", None)
-            else:
-                metadata["active_run_id"] = run.id
+                session = await store.get_session(
+                    run.session_id,
+                    run.effective_scope,
+                )
+                metadata = dict(session.metadata) if session is not None else {}
+                metadata.update(
+                    {
+                        "latest_run_id": run.id,
+                        "latest_event_type": event.event_type,
+                        "last_activity_at": event.created_at,
+                    }
+                )
+                if RunStatus.is_terminal(effective_status):
+                    if metadata.get("active_run_id") == run.id:
+                        metadata.pop("active_run_id", None)
+                else:
+                    metadata["active_run_id"] = run.id
 
-            await self.store.update_session(
-                session_id=run.session_id,
-                status=(
-                    session_status.value
-                    if session_status
-                    else _session_status_for_run(effective_status)
-                ),
-                metadata=metadata,
-                effective_scope=run.effective_scope,
-            )
-            RUN_TRANSITION_COUNT.labels(status=effective_status.value).inc()
-            return updated, event
+                await store.update_session(
+                    session_id=run.session_id,
+                    status=(
+                        session_status.value
+                        if session_status
+                        else _session_status_for_run(effective_status)
+                    ),
+                    metadata=metadata,
+                    effective_scope=run.effective_scope,
+                )
+                RUN_TRANSITION_COUNT.labels(status=effective_status.value).inc()
+                return updated, event
 
     async def refresh_message_count(
         self,
