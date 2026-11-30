@@ -299,9 +299,9 @@ class TestBuildModel:
         resolver._settings.openai_api_key = MagicMock()
         resolver._settings.openai_api_key.get_secret_value.return_value = "sk-openai"
 
-        import httpx
+        import httpx2
 
-        with patch("server.app.agent.resolver.init_chat_model") as mock_init, httpx.Client() as http:
+        with patch("server.app.agent.resolver.init_chat_model") as mock_init, httpx2.Client() as http:
             mock_init.return_value.root_client._client = http
             mock_init.return_value.root_async_client._client = http
             resolver.build_model("openai", "gpt-4o")

@@ -19,8 +19,8 @@
 # Workspace:     /workspace (emptyDir mount)
 # Tmp:           /tmp       (emptyDir mount)
 
-ARG GH_CLI_VERSION=2.66.1
-ARG NODE_MAJOR=22
+ARG GH_CLI_VERSION=2.106.0
+ARG NODE_MAJOR=26
 ARG TARGETARCH
 
 FROM python:3.11-slim

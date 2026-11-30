@@ -69,29 +69,15 @@ class TestK8sSandboxEnsureSandbox:
             sb._ensure_sandbox()
 
     def test_ensure_sandbox_creates_sandbox_once(self) -> None:
-        mock_sandbox_obj = MagicMock()
-        mock_sandbox_obj.name = "test-sandbox-123"
-
-        mock_client = MagicMock()
-        mock_client.create_sandbox.return_value = mock_sandbox_obj
-
-        with patch("langchain_k8s_sandbox.sandbox.K8sSandbox._ensure_sandbox"):
-            pass
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "k8s_agent_sandbox": MagicMock(SandboxClient=MagicMock(return_value=mock_client)),
-                "k8s_agent_sandbox.models": MagicMock(
-                    SandboxDirectConnectionConfig=MagicMock(return_value=MagicMock())
-                ),
-            },
-        ):
-            sb = K8sSandbox(template="test-tpl", namespace="test-ns", labels={"k": "v"}, ttl=600)
-
-            with patch.object(sb, "_ensure_sandbox", return_value=mock_sandbox_obj):
-                sb._ensure_sandbox()
-                sb._ensure_sandbox()
+        sdk = pytest.importorskip("k8s_agent_sandbox")
+        with patch.object(sdk, "SandboxClient", autospec=True) as client_type:
+            client = client_type.return_value
+            sandbox = K8sSandbox(template="test-tpl", namespace="test-ns", labels={"k": "v"})
+            assert sandbox._ensure_sandbox() is client.create_sandbox.return_value
+            assert sandbox._ensure_sandbox() is client.create_sandbox.return_value
+            client.create_sandbox.assert_called_once_with(
+                template="test-tpl", namespace="test-ns", labels={"k": "v"}
+            )
 
 
 class TestK8sSandboxExecute:
