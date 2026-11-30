@@ -46,9 +46,12 @@ llm:
 YAML
 ```
 
-Set `OPENAI_API_KEY` in your shell. Start the server with:
+Set `OPENAI_API_KEY` in your shell. The deployment binding below authorizes the
+seeded `default` provider to use that key for the listed model and endpoint.
 
 ```sh
+OPENAI_API_BASE=https://api.openai.com/v1 \
+COGNITION_PROVIDER_BINDINGS='{"default":{"scope":{},"provider":"openai","models":["gpt-4o-mini"],"base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY"}}' \
 COGNITION_ALLOW_UNSAFE_LOCAL_EXECUTION=true \
   uv run --locked --no-dev --extra openai --extra deploy cognition serve --host 127.0.0.1 --port 8000
 ```

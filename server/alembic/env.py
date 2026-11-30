@@ -23,6 +23,7 @@ sys.path.insert(0, str(project_root))
 
 # Import application settings
 from server.app.settings import get_settings
+from server.app.storage.migrations import normalize_postgres_dsn
 
 # Alembic Config object
 config = context.config
@@ -48,15 +49,14 @@ def get_database_url() -> str:
     # Check for explicit database URL override
     db_url = os.environ.get("COGNITION_DATABASE_URL")
     if db_url:
-        return db_url
+        return normalize_postgres_dsn(db_url)
 
     # Construct URL from settings
     backend = getattr(settings, "persistence_backend", "sqlite")
     uri = getattr(settings, "persistence_uri", ".cognition/state.db")
 
     if backend == "postgres":
-        # Use the connection string as-is for PostgreSQL
-        return uri
+        return normalize_postgres_dsn(uri)
     elif backend == "sqlite":
         # Convert relative path to absolute for SQLite
         db_path = Path(uri)

@@ -168,10 +168,10 @@ For explicit migration management:
 
 ```bash
 # Apply latest schema
-docker-compose exec cognition cognition db upgrade
+docker compose run --rm --no-deps cognition cognition db upgrade
 
 # Check current revision
-docker-compose exec cognition cognition db current
+docker compose run --rm --no-deps cognition cognition db current
 
 # Create a new migration (after changing schema.py)
 docker-compose exec cognition cognition db migrate "description"
@@ -452,11 +452,12 @@ scrape_configs:
 
 ## Upgrading
 
-1. Pull the new image: `docker pull cognition:latest`
-2. Run migrations: `docker-compose exec cognition cognition db upgrade`
-3. Rolling restart: `docker-compose up -d --no-deps cognition`
+1. Build the target revision with `docker compose build cognition` or select its immutable image in your deployment.
+2. Drain and stop all Cognition writers, keep PostgreSQL running, and back up the database.
+3. Run `docker compose run --rm --no-deps cognition cognition db upgrade` using the target image.
+4. After the upgrade succeeds, start the service with `docker compose up -d --no-deps cognition` and check `/ready`.
 
-The `StorageBackend.initialize()` call at startup is idempotent — it is safe to run against an existing database.
+PostgreSQL startup creates a fresh schema and records its Alembic revision. Existing Cognition databases must be at the revision bundled with the runtime. Startup stops before modifying a stale or unversioned schema.
 
 ## Runtime hardening branch cutover
 

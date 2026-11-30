@@ -21,6 +21,17 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12"]
 
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: integration
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 12
+
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -41,6 +52,11 @@ jobs:
         run: |
           uv run pytest tests/unit -v
           uv run pytest packages/langchain-k8s-sandbox/tests -v
+
+      - name: Verify PostgreSQL upgrades and the documented first turn
+        env:
+          COGNITION_TEST_POSTGRES_DSN: postgresql://postgres:integration@127.0.0.1:5432/postgres
+        run: uv run pytest tests/integration/test_postgres_upgrade.py tests/integration/test_readme_quickstart.py
 
       - name: Run type checking
         run: uv run mypy .
