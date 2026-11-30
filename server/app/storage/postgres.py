@@ -51,17 +51,10 @@ from server.app.storage.common import (
     now_utc,
 )
 from server.app.storage.message_projection import project_checkpoint_messages
+from server.app.storage.migrations import initialize_postgres_schema
+from server.app.storage.migrations import normalize_postgres_dsn as _normalize_sqlalchemy_async_dsn
 
 logger = structlog.get_logger(__name__)
-
-
-def _normalize_sqlalchemy_async_dsn(connection_string: str) -> str:
-    """Normalize Postgres DSNs for SQLAlchemy async usage."""
-    if connection_string.startswith("postgresql+asyncpg://"):
-        return connection_string
-    if connection_string.startswith("postgresql://"):
-        return connection_string.replace("postgresql://", "postgresql+asyncpg://", 1)
-    return connection_string
 
 
 class PostgresStorageBackend:
@@ -166,8 +159,6 @@ class PostgresStorageBackend:
         """Initialize the database schema from centralized schema definitions."""
         from sqlalchemy.ext.asyncio import create_async_engine
 
-        from server.app.storage.schema import metadata
-
         sqlalchemy_dsn = _normalize_sqlalchemy_async_dsn(self.connection_string)
 
         # Create async SQLAlchemy engine
@@ -181,7 +172,7 @@ class PostgresStorageBackend:
         try:
             async with async_engine.begin() as conn:
                 await conn.exec_driver_sql("SELECT pg_advisory_xact_lock(314820442019)")
-                await conn.run_sync(metadata.create_all)
+                await conn.run_sync(initialize_postgres_schema)
         finally:
             await async_engine.dispose()
 
@@ -189,92 +180,6 @@ class PostgresStorageBackend:
         self._pool = await asyncpg.create_pool(
             asyncpg_dsn, min_size=self.min_pool_size, max_size=self.max_pool_size, command_timeout=60
         )
-
-        logger.info(
-            "PostgreSQL storage initialized",
-            workspace=str(self.workspace_path),
-        )
-
-        # Create tables
-        async with self._connection() as conn:
-            try:
-                await conn.execute(
-                    "ALTER TABLE sessions ADD COLUMN metadata JSONB DEFAULT '{}'::jsonb"
-                )
-            except Exception as exc:
-                if "already exists" not in str(exc).lower():
-                    raise
-
-            await conn.execute(
-                "ALTER TABLE session_runs ADD COLUMN IF NOT EXISTS task_id VARCHAR(36)"
-            )
-            await conn.execute(
-                "ALTER TABLE session_events ADD COLUMN IF NOT EXISTS task_id VARCHAR(36)"
-            )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_session_runs_task "
-                "ON session_runs(task_id, created_at)"
-            )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_session_events_task_sequence "
-                "ON session_events(task_id, sequence)"
-            )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_runtime_tasks_scope_page "
-                "ON runtime_tasks(agent_name, scope_key, created_at, id)"
-            )
-
-            # Sessions table
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS sessions (
-                    id TEXT PRIMARY KEY,
-                    workspace_path TEXT NOT NULL,
-                    title TEXT,
-                    thread_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    config JSONB NOT NULL,
-                    scopes JSONB DEFAULT '{}',
-                    message_count INTEGER DEFAULT 0,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-                """
-            )
-
-            # Messages table
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS messages (
-                    id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                    role TEXT NOT NULL,
-                    content TEXT,
-                    parent_id TEXT,
-                    tool_calls JSONB,
-                    tool_call_id TEXT,
-                    token_count INTEGER,
-                    model_used TEXT,
-                    metadata JSONB,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-                """
-            )
-
-            # Indexes
-            await conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_messages_session 
-                ON messages(session_id, created_at)
-                """
-            )
-
-            await conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_sessions_workspace 
-                ON sessions(workspace_path)
-                """
-            )
 
         logger.info(
             "PostgreSQL storage initialized",

@@ -22,7 +22,7 @@ def upgrade() -> None:
         else "json_extract(metadata, '$.idempotency_key')"
     )
     key_type = (
-        "json_typeof(metadata->'idempotency_key')"
+        "json_typeof(CAST(metadata AS json)->'idempotency_key')"
         if postgres
         else "json_type(metadata, '$.idempotency_key')"
     )

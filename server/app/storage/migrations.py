@@ -1,9 +1,4 @@
-"""Database migration utilities.
-
-Provides programmatic access to Alembic migrations for auto-migration
-on startup. This ensures databases are always up-to-date without
-requiring manual intervention.
-"""
+"""Database migration utilities and PostgreSQL runtime revision checks."""
 
 from __future__ import annotations
 
@@ -16,7 +11,8 @@ from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.engine import Connection
 
 logger = structlog.get_logger(__name__)
 
@@ -27,7 +23,14 @@ class MigrationError(Exception):
     pass
 
 
-def get_alembic_config(database_url: str) -> Config:
+def normalize_postgres_dsn(url: str) -> str:
+    """Select the asyncpg driver for a plain PostgreSQL URL."""
+    if url.startswith("postgresql://"):
+        return url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    return url
+
+
+def get_alembic_config(database_url: str | None = None) -> Config:
     """Create Alembic configuration for the given database URL.
 
     Args:
@@ -36,15 +39,38 @@ def get_alembic_config(database_url: str) -> Config:
     Returns:
         Configured Alembic Config object.
     """
-    # Find alembic.ini relative to this file
-    # Alembic files are in server/alembic/
-    alembic_dir = Path(__file__).parent.parent / "alembic"
+    alembic_dir = Path(__file__).resolve().parents[2] / "alembic"
 
     config = Config()
     config.set_main_option("script_location", str(alembic_dir))
-    config.set_main_option("sqlalchemy.url", database_url)
+    if database_url is not None:
+        config.set_main_option("sqlalchemy.url", database_url)
 
     return config
+
+
+def initialize_postgres_schema(connection: Connection) -> None:
+    """Bootstrap a new schema or require an operator migration before serving."""
+    from server.app.storage.schema import metadata
+
+    script = ScriptDirectory.from_config(get_alembic_config())
+    context = MigrationContext.configure(connection)
+    current = context.get_current_heads()
+    if set(current) == set(script.get_heads()):
+        return
+
+    existing = set(inspect(connection).get_table_names())
+    managed = set(metadata.tables) | {"alembic_version", "store", "checkpoints"}
+    if current or existing.intersection(managed):
+        revision = ", ".join(current) or "unversioned"
+        raise MigrationError(
+            f"PostgreSQL schema is {revision}, expected {script.get_current_head()}. "
+            "Check database and runtime versions and run cognition db upgrade before startup."
+        )
+
+    # The caller holds a transaction-scoped advisory lock across creation and stamping.
+    metadata.create_all(connection)
+    context.stamp(script, "heads")
 
 
 def needs_migration(database_url: str) -> bool:

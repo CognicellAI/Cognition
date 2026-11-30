@@ -10,6 +10,7 @@ Commands:
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import typer
@@ -232,7 +233,7 @@ def db_upgrade(
         console.print(f"[bold red]Error:[/bold red] alembic.ini not found at {alembic_ini}")
         raise typer.Exit(1)
 
-    cmd = ["alembic", "-c", str(alembic_ini), "upgrade", revision]
+    cmd = [sys.executable, "-m", "alembic", "-c", str(alembic_ini), "upgrade", revision]
 
     if sql:
         cmd.append("--sql")
@@ -281,7 +282,7 @@ def db_downgrade(
         console.print(f"[bold red]Error:[/bold red] alembic.ini not found at {alembic_ini}")
         raise typer.Exit(1)
 
-    cmd = ["alembic", "-c", str(alembic_ini), "downgrade", revision]
+    cmd = [sys.executable, "-m", "alembic", "-c", str(alembic_ini), "downgrade", revision]
 
     if sql:
         cmd.append("--sql")
@@ -331,7 +332,7 @@ def db_migrate(
         console.print(f"[bold red]Error:[/bold red] alembic.ini not found at {alembic_ini}")
         raise typer.Exit(1)
 
-    cmd = ["alembic", "-c", str(alembic_ini), "revision", "-m", message]
+    cmd = [sys.executable, "-m", "alembic", "-c", str(alembic_ini), "revision", "-m", message]
 
     if autogenerate:
         cmd.append("--autogenerate")
@@ -366,7 +367,7 @@ def db_current(
         console.print(f"[bold red]Error:[/bold red] alembic.ini not found at {alembic_ini}")
         raise typer.Exit(1)
 
-    cmd = ["alembic", "-c", str(alembic_ini), "current"]
+    cmd = [sys.executable, "-m", "alembic", "-c", str(alembic_ini), "current"]
 
     if verbose:
         cmd.append("-v")
@@ -402,7 +403,7 @@ def db_history(
         console.print(f"[bold red]Error:[/bold red] alembic.ini not found at {alembic_ini}")
         raise typer.Exit(1)
 
-    cmd = ["alembic", "-c", str(alembic_ini), "history"]
+    cmd = [sys.executable, "-m", "alembic", "-c", str(alembic_ini), "history"]
 
     if verbose:
         cmd.append("-v")
@@ -445,7 +446,7 @@ def db_init() -> None:
     console.print(f"Backend: {settings.persistence_backend}")
     console.print(f"URI: {settings.persistence_uri}")
 
-    cmd = ["alembic", "-c", str(alembic_ini), "upgrade", "head"]
+    cmd = [sys.executable, "-m", "alembic", "-c", str(alembic_ini), "upgrade", "head"]
 
     try:
         result = subprocess.run(
