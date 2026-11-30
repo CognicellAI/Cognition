@@ -9,6 +9,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.3] — 2026-11-30
+
+### Fixed
+
+- Lambda MicroVM Agents can use the native Deep Agents file tools when the named `execute` tool is blocked. Cognition denies direct Agent shell commands while allowing the framework to read and edit files inside the assigned guest.
+- Inherited `write_file` creates or replaces a file. Use `edit_file` for a targeted change. Images for callers on 0.17.2 or graphs requiring bounded filesystem operations still need `/workspace/files`. See the [MicroVM deployment guidance](docs/guides/deployment.md).
+
 ## [0.17.2] — 2026-11-30
 
 ### Fixed
