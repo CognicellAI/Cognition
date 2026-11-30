@@ -1,5 +1,13 @@
 # Cognition Roadmap
 
+## MicroVM sandbox as tool
+
+Layer 3 execution and Layer 4 graph construction, medium effort. Reuse pinned
+Deep Agents filesystem operations for shell-enabled MicroVM graphs. Verify
+workspace path reuse, create-only uploads, edits and guest execution against
+the same filesystem. Restricted graphs keep bounded workspace operations.
+Depends on the existing MicroVM execution and transfer transports.
+
 ## Scoped provider routes
 
 Layers 1, 4 and 6, medium effort. Derive a gateway path from trusted scope keys using an

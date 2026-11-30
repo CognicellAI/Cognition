@@ -41,6 +41,7 @@ from deepagents.backends.protocol import (
 
 logger = structlog.get_logger(__name__)
 
+from server.app.agent.microvm_shell_files import MicroVmShellFiles  # noqa: E402
 from server.app.storage.config_models import LambdaMicroVmQuota, SandboxProfile  # noqa: E402
 from server.app.telemetry import operation_context
 
@@ -655,6 +656,7 @@ class CognitionAwsLambdaMicroVmSandboxBackend(SandboxBackendProtocol):
         profile_config: SandboxProfile | None = None,
         protected_paths: list[str] | None = None,
         workspace_root: str = "/workspace",
+        shell_file_tools: bool = False,
         runtime_initializer: Callable[[str], dict[str, Any]] | None = None,
     ) -> None:
         self._root_dir = Path(root_dir).resolve()
@@ -669,6 +671,7 @@ class CognitionAwsLambdaMicroVmSandboxBackend(SandboxBackendProtocol):
         self._released = False
         self._last_runtime_metadata: dict[str, Any] = {}
         self._workspace_root = workspace_root.rstrip("/") or "/"
+        self._shell_files = MicroVmShellFiles(self, self._workspace_root) if shell_file_tools else None
 
     @property
     def workspace_root(self) -> str:
@@ -870,6 +873,11 @@ class CognitionAwsLambdaMicroVmSandboxBackend(SandboxBackendProtocol):
         result: ExecuteResponse = backend.execute(command, timeout=timeout)
         return result
 
+    def _file_target(self, path: str) -> tuple[Any, str]:
+        if self._shell_files is not None:
+            return self._shell_files, self._shell_files.workspace_path(path)
+        return self._get_backend(), path
+
     @operation_context()
     def read(
         self,
@@ -878,7 +886,7 @@ class CognitionAwsLambdaMicroVmSandboxBackend(SandboxBackendProtocol):
         limit: int = 2000,
     ) -> ReadResult:
         """Read file content from the AWS Lambda MicroVM sandbox."""
-        backend = self._get_backend()
+        backend, file_path = self._file_target(file_path)
         result: ReadResult = backend.read(file_path, offset=offset, limit=limit)
         return result
 
@@ -887,7 +895,7 @@ class CognitionAwsLambdaMicroVmSandboxBackend(SandboxBackendProtocol):
         """Write file content to the AWS Lambda MicroVM sandbox."""
         if self._is_protected_path(file_path):
             raise PermissionError(f"Writing to protected path is not allowed: {file_path}")
-        backend = self._get_backend()
+        backend, file_path = self._file_target(file_path)
         result: WriteResult = backend.write(file_path, content)
         return result
 
@@ -902,13 +910,13 @@ class CognitionAwsLambdaMicroVmSandboxBackend(SandboxBackendProtocol):
         """Edit file content in the AWS Lambda MicroVM sandbox."""
         if self._is_protected_path(file_path):
             raise PermissionError(f"Editing protected path is not allowed: {file_path}")
-        backend = self._get_backend()
+        backend, file_path = self._file_target(file_path)
         return backend.edit(file_path, old_string, new_string, replace_all=replace_all)
 
     @operation_context()
     def ls(self, path: str) -> LsResult:
         """List directory entries in the AWS Lambda MicroVM sandbox."""
-        backend = self._get_backend()
+        backend, path = self._file_target(path)
         result: LsResult = backend.ls(path)
         return result
 
@@ -922,7 +930,7 @@ class CognitionAwsLambdaMicroVmSandboxBackend(SandboxBackendProtocol):
         max_count: int | None = None,
     ) -> GrepResult:
         """Search files in the AWS Lambda MicroVM sandbox."""
-        backend = self._get_backend()
+        backend, path = self._file_target(path or "/")
         kwargs: dict[str, Any] = {"path": path, "glob": glob}
         if max_count is not None:
             kwargs["max_count"] = max_count
@@ -932,7 +940,7 @@ class CognitionAwsLambdaMicroVmSandboxBackend(SandboxBackendProtocol):
     @operation_context()
     def glob(self, pattern: str, path: str | None = "/") -> GlobResult:
         """Find matching files in the AWS Lambda MicroVM sandbox."""
-        backend = self._get_backend()
+        backend, path = self._file_target(path or "/")
         result: GlobResult = backend.glob(pattern, path=path)
         return result
 
@@ -1399,6 +1407,7 @@ def create_sandbox_backend(
     aws_lambda_microvm_profile: str = "default",
     aws_lambda_microvm_execution_role_arn: str | None = None,
     aws_lambda_microvm_profile_config: SandboxProfile | None = None,
+    shell_file_tools: bool = False,
     runtime_initializer: Callable[[str], dict[str, Any]] | None = None,
 ) -> (
     FilesystemBackend | CognitionKubernetesSandboxBackend | CognitionAwsLambdaMicroVmSandboxBackend
@@ -1469,6 +1478,7 @@ def create_sandbox_backend(
             root_dir=root_dir,
             sandbox_id=sandbox_id,
             profile=aws_lambda_microvm_profile,
+            shell_file_tools=shell_file_tools,
             execution_role_arn=aws_lambda_microvm_execution_role_arn,
             profile_config=aws_lambda_microvm_profile_config,
             runtime_initializer=runtime_initializer,
