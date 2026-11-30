@@ -406,6 +406,35 @@ class TestLambdaMicroVmSandboxAdapter:
         assert download[0].content == b"print(42)"
         assert http_client.files == {"src/main.py": b"print(42)"}
 
+    @pytest.mark.parametrize(
+        ("status", "payload", "expected"),
+        [
+            (404, {"error": "NotFound"}, "file_not_found"),
+            (403, {"error": "PermissionDenied"}, "permission_denied"),
+            (404, ["NotFound"], "invalid_path"),
+            (404, {"error": "NotFound", "extra": "x" * 16384}, "invalid_path"),
+        ],
+    )
+    def test_streaming_download_preserves_only_bounded_file_errors(
+        self, status: int, payload: object, expected: str
+    ) -> None:
+        def runtime(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/healthz":
+                return httpx.Response(200, json={"workspace_root": "/workspace"})
+            assert request.url.path == "/download"
+            return httpx.Response(status, stream=httpx.ByteStream(json.dumps(payload).encode()))
+
+        with httpx.Client(transport=httpx.MockTransport(runtime)) as http_client:
+            sandbox = LambdaMicroVmSandbox(
+                image_identifier=IMAGE_ARN,
+                client=FakeLambdaMicroVmsClient(),
+                http_client=http_client,
+            )
+
+            [download] = sandbox.download_files(["/workspace/AGENTS.md"])
+
+        assert download.error == expected
+
     def test_terminate_calls_control_plane_and_clears_runtime_token(self) -> None:
         client = FakeLambdaMicroVmsClient()
         http_client = FakeHttpClient()

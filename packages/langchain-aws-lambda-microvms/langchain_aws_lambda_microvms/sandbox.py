@@ -49,6 +49,7 @@ TERMINATED_STATE = "TERMINATED"
 TERMINAL_STATES = {TERMINATED_STATE}
 AUTH_HEADER_NAME = "X-aws-proxy-auth"
 PORT_HEADER_NAME = "X-aws-proxy-port"
+MAX_FILE_ERROR_BYTES = 4096
 FileTransferError = Literal[
     "file_not_found",
     "permission_denied",
@@ -73,7 +74,9 @@ def _response_text(stdout: str, stderr: str) -> str:
     return stdout or stderr
 
 
-def _file_error_from_payload(payload: Mapping[str, Any]) -> FileTransferError:
+def _file_error_from_payload(payload: object) -> FileTransferError:
+    if not isinstance(payload, Mapping):
+        return "invalid_path"
     error = str(payload.get("error", "")).lower()
     message = str(payload.get("message", "")).lower()
     detail = f"{error} {message}"
@@ -405,6 +408,20 @@ class LambdaMicroVmSandbox(BaseSandbox):
                     method, self._runtime_url(path), headers=self._auth_headers,
                     json=json_body, timeout=timeout,
                 ) as response:
+                    if path == "/download" and response.is_error:
+                        # A streamed status error has no readable body. Retain only a
+                        # small diagnostic so missing files and other failures stay distinct.
+                        limit = min(MAX_FILE_ERROR_BYTES, max_response_bytes)
+                        error_body = bytearray()
+                        for chunk in response.iter_bytes(chunk_size=MAX_FILE_ERROR_BYTES):
+                            if len(error_body) + len(chunk) > limit:
+                                response.raise_for_status()
+                            error_body.extend(chunk)
+                        httpx.Response(
+                            response.status_code,
+                            content=bytes(error_body),
+                            request=response.request,
+                        ).raise_for_status()
                     response.raise_for_status()
                     body = bytearray()
                     for chunk in response.iter_bytes(chunk_size=65536):
