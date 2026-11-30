@@ -656,8 +656,9 @@ class CognitionAwsLambdaMicroVmSandboxBackend(SandboxBackendProtocol):
         profile_config: SandboxProfile | None = None,
         protected_paths: list[str] | None = None,
         workspace_root: str = "/workspace",
-        shell_file_tools: bool = False,
         runtime_initializer: Callable[[str], dict[str, Any]] | None = None,
+        *,
+        shell_file_tools: bool = False,
     ) -> None:
         self._root_dir = Path(root_dir).resolve()
         self._runtime_initializer = runtime_initializer
@@ -1407,8 +1408,9 @@ def create_sandbox_backend(
     aws_lambda_microvm_profile: str = "default",
     aws_lambda_microvm_execution_role_arn: str | None = None,
     aws_lambda_microvm_profile_config: SandboxProfile | None = None,
-    shell_file_tools: bool = False,
     runtime_initializer: Callable[[str], dict[str, Any]] | None = None,
+    *,
+    shell_file_tools: bool = False,
 ) -> (
     FilesystemBackend | CognitionKubernetesSandboxBackend | CognitionAwsLambdaMicroVmSandboxBackend
 ):
