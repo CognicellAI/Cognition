@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ScopeGrant(BaseModel):
@@ -18,13 +20,51 @@ class ScopeGrant(BaseModel):
         return self.scope.items() <= scope.items()
 
 
+_SCOPE_FIELD = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+_ROUTE_SEGMENT = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
 class ProviderBinding(ScopeGrant):
     provider: str
     models: list[str] = Field(min_length=1)
     base_url: str | None = None
+    base_url_template: str | None = None
     api_key_env: str | None = None
     role_arn: str | None = None
     region: str | None = None
+
+    @model_validator(mode="after")
+    def validate_template(self) -> ProviderBinding:
+        template = self.base_url_template
+        if template is None:
+            return self
+        parts = urlsplit(template)
+        segments = parts.path.split("/")[1:]
+        if (
+            self.base_url is not None
+            or self.provider != "openai_compatible"
+            or not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(?::[0-9]+)?/[^?#]+", template)
+            or not parts.hostname
+            or parts.port == 0
+            or not any(_SCOPE_FIELD.fullmatch(s) for s in segments)
+            or any(not (_SCOPE_FIELD.fullmatch(s) or _ROUTE_SEGMENT.fullmatch(s)) for s in segments)
+        ):
+            raise ValueError("Expected a fixed HTTP(S) gateway and whole path-segment scope fields")
+        return self
+
+    def for_scope(self, scope: dict[str, str]) -> ProviderBinding | None:
+        """Resolve an exact endpoint using only the authenticated scope."""
+        if not self.admits(scope):
+            return None
+        template = self.base_url_template
+        if template is None:
+            return self
+        for field in _SCOPE_FIELD.findall(template):
+            if not _ROUTE_SEGMENT.fullmatch(scope.get(field, "")):
+                return None
+        return self.model_copy(
+            update={"base_url": template.format_map(scope), "base_url_template": None}
+        )
 
 
 class McpBinding(ScopeGrant):

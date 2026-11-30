@@ -1,5 +1,12 @@
 # Cognition Roadmap
 
+## Scoped provider routes
+
+Layers 1, 4 and 6, medium effort. Derive a gateway path from trusted scope keys using an
+operator-configured template. Accept two scopes using the same provider ID,
+fixed-endpoint standalone use, denial of foreign paths and missing scope,
+and downstream RC image verification. See the deployment guide.
+
 ## Public discovery extensions
 
 Layer 6 feature, small effort. Builders can declare optional data-only extensions

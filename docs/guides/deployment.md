@@ -505,3 +505,23 @@ New native and A2A attempts expose `metadata.dispatch_status` on the run record.
 An API-key binding without a credential source supplies a nonsecret placeholder for key-based SDKs. A real credential requires its environment name in the grant. Vertex AI uses deployment ADC, `COGNITION_VERTEX_PROJECT` and the granted region. A remote async delegate requires its exact URL, graph ID and SDK credential source in `COGNITION_ASYNC_DELEGATE_BINDINGS`. Remote executor authorization belongs to that deployment. Cognition supports local middleware inheritance for synchronous children. Give remote graphs only the capabilities their own execution policy permits.
 
 The packaged default Lambda MicroVM command server and Kubernetes sandbox serve structured file operations at `/workspace/files`. Rebuild custom MicroVM images against this protocol and provision a newly admitted profile digest before cutover. Run `examples/aws-lambda-microvm-default-runtime/scripts/package-runtime.sh` to include the shared process and file helpers. The HTTP capture limit and provider-confirmed retirement apply to command deadlines. An unavailable provider can leave teardown pending. Keep the reservation and reconcile its observed state before replacement.
+
+### Model gateways with scoped paths
+
+A standalone deployment with a fixed endpoint uses the existing provider
+binding with `base_url`. A multi-tenant application can configure one
+OpenAI-compatible gateway and use authenticated scope values in its path.
+
+```json
+{"shared":{"scope":{},"provider":"openai_compatible","models":["assistant"],"api_key_env":"GATEWAY_API_KEY","base_url_template":"https://models.internal/tenants/{tenant_id}/agents/{agent_id}/v1"}}
+```
+
+Set this JSON in `COGNITION_PROVIDER_BINDINGS`. Configure the named keys in
+`COGNITION_SCOPE_KEYS` and require scoping. The trusted ingress must discard
+incoming scope headers and set their values after authorization. Include all
+dimensions needed to identify the destination. Each substitution is one path
+segment containing 1–128 ASCII letters, digits, underscores or hyphens. The
+scheme, authority, credential reference and permitted model IDs are deployment
+configuration. A builder can select the named binding or register its exact
+resolved URL. Cognition checks stored and pinned selections against the
+current scope before use. Template expansion performs no I/O.
