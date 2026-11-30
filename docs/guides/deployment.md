@@ -504,15 +504,19 @@ New native and A2A attempts expose `metadata.dispatch_status` on the run record.
 
 An API-key binding without a credential source supplies a nonsecret placeholder for key-based SDKs. A real credential requires its environment name in the grant. Vertex AI uses deployment ADC, `COGNITION_VERTEX_PROJECT` and the granted region. A remote async delegate requires its exact URL, graph ID and SDK credential source in `COGNITION_ASYNC_DELEGATE_BINDINGS`. Remote executor authorization belongs to that deployment. Cognition supports local middleware inheritance for synchronous children. Give remote graphs only the capabilities their own execution policy permits.
 
-For shell-enabled MicroVM graphs, supply an image with Python 3, a POSIX shell,
+For MicroVM graphs using inherited file tools, supply an image with Python 3, a POSIX shell,
 GNU coreutils and the authenticated execution and transfer endpoints. Deep Agents
 provides the file operations. Its `write_file` replaces existing files. Call
 `edit_file` for a targeted change. Custom images should exercise both small
 inline edits and large edits using guest scratch storage.
 
-Retain `/workspace/files` for 0.17.2 callers and graphs with restricted or
-approval-gated shell access, filesystem rules, custom middleware or a synchronous
-child that narrows shell access. Their bounded path keeps the create-only
+Blocking the named `execute` tool denies Agent-supplied shell commands. The
+file tools still run framework-generated operations inside the guest. Blocking
+`execute` alone makes no workspace-only confinement guarantee.
+
+Retain `/workspace/files` for 0.17.2 callers, graphs with approval-gated shell
+access, filesystem rules or custom middleware, and synchronous children whose
+tool selection or independent policy requires bounded operations. Their bounded path keeps the create-only
 contract. The packaged MicroVM command server and Kubernetes sandbox support
 this endpoint. Package the default image with
 `examples/aws-lambda-microvm-default-runtime/scripts/package-runtime.sh`.

@@ -329,18 +329,15 @@ async def _resolve_sandbox_profile_config(
     return profile
 
 
-def _child_restricts_shell(child: Any) -> bool:
-    """A synchronous child inherits the parent's backend and may narrow its tools."""
+def _child_requires_bounded_files(child: Any) -> bool:
+    """A shared backend must honor a child's independent filesystem or approval policy."""
     if isinstance(child, SubagentDefinition):
         child = child.model_dump(exclude_none=True)
     if not isinstance(child, dict):
         return True
-    config = child.get("config") or {}
     return bool(
         child.get("permissions") or child.get("middleware") or "tools" in child
         or "execute" in (child.get("interrupt_on") or {})
-        or "execute" in config.get("blocked_tools", [])
-        or "execute" in config.get("excluded_tools", [])
     )
 
 
@@ -500,15 +497,13 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
         }
     )
 
-    # A graph shares its backend with synchronous children. Keep the bounded
-    # interface whenever shell authority is narrowed or delegated independently.
+    # ToolSecurityMiddleware checks the named Agent tool. Trusted file operations
+    # can use the command transport even when the Agent cannot invoke execute.
     shell_file_tools = (
         settings.sandbox_backend == "aws_lambda_microvm"
-        and "execute" not in blocked_tools
-        and "execute" not in excluded_tools
         and "execute" not in agent_interrupt_on
         and not agent_permissions
-        and not any(_child_restricts_shell(child) for child in raw_subagents)
+        and not any(_child_requires_bounded_files(child) for child in raw_subagents)
         and not params.middleware
     )
     construct_sandbox = partial(_create_sandbox,

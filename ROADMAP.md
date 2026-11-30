@@ -3,9 +3,9 @@
 ## MicroVM sandbox as tool
 
 Layer 3 execution and Layer 4 graph construction, medium effort. Reuse pinned
-Deep Agents filesystem operations for shell-enabled MicroVM graphs. Verify
+Deep Agents filesystem operations for MicroVM graphs, including Agents with `execute` blocked. Verify
 workspace path reuse, whole-file replacement, edits and guest execution against
-the same filesystem. Restricted graphs keep bounded workspace operations.
+the same filesystem. Explicit filesystem policies keep bounded workspace operations.
 Depends on the existing MicroVM execution and transfer transports.
 
 ## Scoped provider routes

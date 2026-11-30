@@ -118,7 +118,7 @@ authorization token, waits for health, and calls the authenticated runtime proxy
 Lifecycle metadata deliberately omits the token and records a role fingerprint
 instead of exposing the role value in every signal.
 
-The graph runs in the Cognition server. A shell-enabled graph uses Deep Agents'
+The graph runs in the Cognition server. A graph can block the Agent's direct `execute` calls and still use Deep Agents'
 `BaseSandbox` file tools against the remote MicroVM. A tool path such as
 `src/main.py` and the physical workspace path returned by `ls` identify the
 same guest file. `write_file` creates or replaces it. `edit_file` updates the

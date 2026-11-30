@@ -167,13 +167,13 @@ async def test_required_initializer_reaches_sdk_with_exact_scope(tmp_path):
 
 @pytest.mark.parametrize("policy, inherited", [
     ({}, True),
-    ({"blocked_tools": ["execute"]}, False),
-    ({"excluded_tools": ["execute"]}, False),
+    ({"blocked_tools": ["execute"]}, True),
+    ({"excluded_tools": ["execute"]}, True),
     ({"interrupt_on": {"execute": True}}, False),
     ({"permissions": [{"operations": ["write"], "paths": ["/data/**"], "mode": "deny"}]}, False),
     ({"subagents": [{"name": "coder", "system_prompt": "Use the workspace."}]}, True),
     ({"subagents": [{"name": "reader", "system_prompt": "Read files.",
-                     "config": {"blocked_tools": ["execute"]}}]}, False),
+                     "config": {"blocked_tools": ["execute"]}}]}, True),
 ])
 async def test_microvm_graph_selects_file_transport(tmp_path, policy, inherited):
     store = DefaultConfigStore(MemoryConfigRegistry(), workspace_path=tmp_path)
