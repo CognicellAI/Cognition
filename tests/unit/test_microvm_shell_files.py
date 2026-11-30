@@ -40,3 +40,44 @@ def test_failed_transfer_does_not_invoke_guest_command():
     assert response.path == "/workspace/keep.py"
     assert response.error == "permission_denied"
     guest.execute.assert_not_called()
+
+
+def test_linux_guest_file_tools_share_a_filesystem(tmp_path):
+    """Run the upstream tool commands on an ordinary filesystem without a provider."""
+    import shlex
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import pytest
+
+    if sys.platform != "linux":
+        pytest.skip("The MicroVM guest supplies Linux coreutils")
+    guest = MagicMock()
+
+    def transfer(files):
+        for path, data in files:
+            assert Path(path).parent == tmp_path
+            Path(path).write_bytes(data)
+        return [FileUploadResponse(path=path) for path, _ in files]
+
+    def execute(command, *, timeout=None):
+        result = subprocess.run(
+            ["sh", "-c", command], cwd=tmp_path, capture_output=True, text=True,
+            timeout=timeout or 20, check=False,
+        )
+        return ExecuteResponse(output=result.stdout + result.stderr, exit_code=result.returncode)
+
+    guest.execute.side_effect = execute
+    guest.upload_files.side_effect = transfer
+    files = MicroVmShellFiles(guest, str(tmp_path))
+    path = files.workspace_path("/bin/report.sh")
+    assert files.write(path, "initial").error is None
+    assert files.write(path, "#!/bin/sh\necho before\n").error is None
+    assert "before" in files.read(path).file_data["content"]
+    Path(path).chmod(0o750)
+    assert files.edit(path, "before", "after").error is None
+    result = files.execute(shlex.quote(path))
+    assert result.exit_code == 0 and result.output.strip() == "after"
+    assert Path(path).stat().st_mode & 0o777 == 0o750
+    assert list(tmp_path.glob(".upload-*")) == []
