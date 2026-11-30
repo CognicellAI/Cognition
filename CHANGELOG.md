@@ -9,9 +9,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Runtime hardening compatibility
+## [0.17.0] — 2026-11-30
 
-- The integration line uses wheel version `0.17.0.dev0` and chart `0.2.0-dev.0`. Select an image built from the same source revision. These versions identify local development artifacts.
+### Added
+
+- Builders can publish optional, data-only A2A discovery extensions on individual Agent Cards. Existing cards and stored definition digests retain their previous shape when extensions are omitted.
+
+### Changed
+
+- Updated the runtime to Deep Agents 0.7.43, LangChain 1.5.2 and LangGraph 1.2.24. The OpenAI and Anthropic transports enforce the deployment redirect policy on the updated SDKs.
+
+### Fixed
+
+- PostgreSQL startup checks the Alembic revision before accepting traffic. Revision 008 preserves valid legacy idempotency keys in JSON and JSONB metadata columns and reports conflicting records before changing the schema.
+- The standalone quick start authorizes its seeded OpenAI provider and streams the first reply with the documented deployment settings.
+- Managed MCP calls propagate the durable invocation run ID. Transient transport failures are contained without replaying tool calls.
+
+### Upgrade notes
+
 - Agent middleware names and registered or inline output schemas replace serialized Python imports. Register file and MLflow prompts through deployment settings. Protected provider, sandbox, MCP and remote delegation bindings govern saved configuration and execution, including probes. Unadmitted definitions remain available for operator inventory through `cognition config-preflight`.
 - Scoped mutations require an exact, API-owned record. Deployment file mutation and rollback endpoints have been removed. Ship infrastructure settings through the deployment. A read of inherited configuration continues to resolve a unique most-specific match.
 - Schema 011 covers scoped session and run admission, shared budgets, encrypted single-use OAuth handoffs and checkpoint ownership. Native SSE clients can reconnect to a retained run using its durable sequence. Stop writers and review the [cutover and recovery procedure](docs/guides/deployment.md#runtime-hardening-branch-cutover) before upgrading.

@@ -1,8 +1,8 @@
 apiVersion: v2
 name: cognition
 description: Cognition AI coding assistant - batteries-included AI backend
-version: 0.2.0-dev.0
-appVersion: "0.17.0.dev0"
+version: 0.2.0
+appVersion: "0.17.0"
 home: https://github.com/CognicellAI/Cognition
 sources:
   - https://github.com/CognicellAI/Cognition
