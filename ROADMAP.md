@@ -15,7 +15,7 @@ The Kubernetes adapter uses agent-sandbox SDK 0.4.6 with the v1alpha1 SandboxTem
 
 ## Runtime hardening implementation
 
-Implemented on the integration branch based on upstream `f096674`. The executable revision qualified here is `241df06`. Upstream review and release admission are pending. The [proposal sequence](docs/proposals/index.md#hardening-implementation-order) records migration plans, dependencies, and acceptance cases. Delivery estimates are relative, with M representing a bounded subsystem change and L a change spanning persistence or execution backends.
+The runtime hardening implementation was merged in [PR 235](https://github.com/CognicellAI/Cognition/pull/235). PostgreSQL upgrade admission and first-turn regressions were addressed in [PR 237](https://github.com/CognicellAI/Cognition/pull/237) for the 0.17.0 candidate. The [proposal sequence](docs/proposals/index.md#hardening-implementation-order) records migration plans, dependencies, and acceptance cases. Delivery estimates are relative, with M representing a bounded subsystem change and L a change spanning persistence or execution backends.
 
 | Priority and work | Layers | Effort | Acceptance |
 | --- | --- | --- | --- |
