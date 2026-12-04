@@ -293,6 +293,7 @@ class TestServiceStoreWiring:
         # We patch the service's storage_backend directly for session lookup,
         # get_checkpointer, and get_store.
         s = MagicMock(spec=Settings)
+        s.outbound_a2a_enabled = False
         s.workspace_path = tmp_path
         service = DeepAgentStreamingService(s)
         service.storage_backend = MagicMock()

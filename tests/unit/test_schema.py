@@ -35,7 +35,8 @@ class TestSchemaDefinitions:
         assert "mcp_readiness" in table_names
         assert "rate_budgets" in table_names
         assert "mcp_oauth_handoffs" in table_names
-        assert len(table_names) == 12
+        assert "outbound_a2a_calls" in table_names
+        assert len(table_names) == 13
 
     def test_sessions_table_columns(self) -> None:
         """Test sessions table has expected columns."""
