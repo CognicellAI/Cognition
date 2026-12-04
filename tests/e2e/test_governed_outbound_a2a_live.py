@@ -42,6 +42,7 @@ from langchain_core.outputs import ChatGenerationChunk
 
 from server.app.agent.outbound_a2a import AgentgatewayOutboundA2aTransport
 from server.app.llm.deep_agent_service import SessionAgentManager
+from server.app.protocols.a2a.outbound_peer import OUTBOUND_PEER_EXTENSION_URI
 from server.app.protocols.a2a.routes import mount_a2a_routes
 from server.app.settings import Settings
 from server.app.storage.artifact_store import MemoryArtifactStore
@@ -696,6 +697,7 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                         "a2a": {
                             "exposed": True,
                             "default_input_modes": ["text/plain", "application/json"],
+                            "outbound_peer": {"enabled": True},
                         },
                     },
                 )
@@ -781,12 +783,8 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                 )
                 async with cli1:
                     r1 = await cli1.post(
-                    "/a2a/bob-agent",
-                        headers={
-                            "x-cognition-outbound-target-url": f"http://localhost:{alice_a2a_port}/a2a",
-                            "x-cognition-outbound-target-did": alice_did,
-                            "x-cognition-outbound-idempotent-message-id": "true",
-                        },
+                        "/a2a/bob-agent",
+                        headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
                         json={
                             "jsonrpc": "2.0",
                             "id": "g4-1",
@@ -795,6 +793,13 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                                 "message": {
                                     "messageId": "m-alice-jit-1",
                                     "role": "ROLE_USER",
+                                    "metadata": {
+                                        OUTBOUND_PEER_EXTENSION_URI: {
+                                            "url": f"http://localhost:{alice_a2a_port}/a2a",
+                                            "did": alice_did,
+                                            "idempotent_message_id": True,
+                                        }
+                                    },
                                     "parts": [{"text": "Review Alice Q4 CSV"}],
                                 }
                             },
@@ -974,10 +979,7 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                     ra, rc = await asyncio.gather(
                         cli3.post(
                             "/a2a/bob-agent",
-                            headers={
-                                "x-cognition-outbound-target-url": f"http://localhost:{alice_a2a_port}/a2a",
-                                "x-cognition-outbound-target-did": alice_did,
-                            },
+                            headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
                             json={
                                 "jsonrpc": "2.0",
                                 "id": "conc-a",
@@ -986,6 +988,12 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                                     "message": {
                                         "messageId": "m-conc-alice",
                                         "role": "ROLE_USER",
+                                        "metadata": {
+                                            OUTBOUND_PEER_EXTENSION_URI: {
+                                                "url": f"http://localhost:{alice_a2a_port}/a2a",
+                                                "did": alice_did,
+                                            }
+                                        },
                                         "parts": [{"text": "Run Alice"}],
                                     }
                                 },
@@ -993,10 +1001,7 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                         ),
                         cli3.post(
                             "/a2a/bob-agent",
-                            headers={
-                                "x-cognition-outbound-target-url": f"http://localhost:{carol_a2a_port}/a2a",
-                                "x-cognition-outbound-target-did": carol_did,
-                            },
+                            headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
                             json={
                                 "jsonrpc": "2.0",
                                 "id": "conc-c",
@@ -1005,6 +1010,12 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                                     "message": {
                                         "messageId": "m-conc-carol",
                                         "role": "ROLE_USER",
+                                        "metadata": {
+                                            OUTBOUND_PEER_EXTENSION_URI: {
+                                                "url": f"http://localhost:{carol_a2a_port}/a2a",
+                                                "did": carol_did,
+                                            }
+                                        },
                                         "parts": [{"text": "Run Carol"}],
                                     }
                                 },
@@ -1057,11 +1068,7 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                 async with cli4:
                     rs = await cli4.post(
                         "/a2a/bob-agent",
-                        headers={
-                            "x-cognition-outbound-target-url": f"http://localhost:{carol_a2a_port}/a2a",
-                            "x-cognition-outbound-target-did": carol_did,
-                            "x-cognition-outbound-idempotent-message-id": "true",
-                        },
+                        headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
                         json={
                             "jsonrpc": "2.0",
                             "id": "g4-short-1",
@@ -1070,6 +1077,13 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                                 "message": {
                                     "messageId": "m-carol-short-1",
                                     "role": "ROLE_USER",
+                                    "metadata": {
+                                        OUTBOUND_PEER_EXTENSION_URI: {
+                                            "url": f"http://localhost:{carol_a2a_port}/a2a",
+                                            "did": carol_did,
+                                            "idempotent_message_id": True,
+                                        }
+                                    },
                                     "parts": [{"text": "Short TTL review"}],
                                 }
                             },
@@ -1175,10 +1189,7 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                 async with cli6:
                     r_alice_rev = await cli6.post(
                         "/a2a/bob-agent",
-                        headers={
-                            "x-cognition-outbound-target-url": f"http://localhost:{alice_a2a_port}/a2a",
-                            "x-cognition-outbound-target-did": alice_did,
-                        },
+                        headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
                         json={
                             "jsonrpc": "2.0",
                             "id": "rev-a",
@@ -1187,6 +1198,12 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                                 "message": {
                                     "messageId": "m-alice-rev",
                                     "role": "ROLE_USER",
+                                    "metadata": {
+                                        OUTBOUND_PEER_EXTENSION_URI: {
+                                            "url": f"http://localhost:{alice_a2a_port}/a2a",
+                                            "did": alice_did,
+                                        }
+                                    },
                                     "parts": [{"text": "Try Alice after revoke"}],
                                 }
                             },
@@ -1198,10 +1215,7 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
 
                     r_carol_ok = await cli6.post(
                         "/a2a/bob-agent",
-                        headers={
-                            "x-cognition-outbound-target-url": f"http://localhost:{carol_a2a_port}/a2a",
-                            "x-cognition-outbound-target-did": carol_did,
-                        },
+                        headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
                         json={
                             "jsonrpc": "2.0",
                             "id": "rev-c",
@@ -1210,6 +1224,12 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                                 "message": {
                                     "messageId": "m-carol-still-ok",
                                     "role": "ROLE_USER",
+                                    "metadata": {
+                                        OUTBOUND_PEER_EXTENSION_URI: {
+                                            "url": f"http://localhost:{carol_a2a_port}/a2a",
+                                            "did": carol_did,
+                                        }
+                                    },
                                     "parts": [{"text": "Carol still works"}],
                                 }
                             },
@@ -1279,10 +1299,7 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                 async with cli7:
                     r_killed = await cli7.post(
                         "/a2a/bob-agent",
-                        headers={
-                            "x-cognition-outbound-target-url": f"http://localhost:{carol_a2a_port}/a2a",
-                            "x-cognition-outbound-target-did": carol_did,
-                        },
+                        headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
                         json={
                             "jsonrpc": "2.0",
                             "id": "kill-c",
@@ -1291,6 +1308,12 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                                 "message": {
                                     "messageId": "m-carol-killed",
                                     "role": "ROLE_USER",
+                                    "metadata": {
+                                        OUTBOUND_PEER_EXTENSION_URI: {
+                                            "url": f"http://localhost:{carol_a2a_port}/a2a",
+                                            "did": carol_did,
+                                        }
+                                    },
                                     "parts": [{"text": "Carol under kill switch"}],
                                 }
                             },

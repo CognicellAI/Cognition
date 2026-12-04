@@ -74,6 +74,10 @@ from server.app.protocols.a2a.inbound import (
     normalize_a2a_parts,
     validate_a2a_part_media_types,
 )
+from server.app.protocols.a2a.outbound_peer import (
+    OutboundPeerValidationError,
+    extract_outbound_peer_extension,
+)
 from server.app.protocols.a2a.task_store import (
     CognitionTaskStore,
     effective_scope_from_context,
@@ -151,7 +155,13 @@ class CognitionA2AExecutor(AgentExecutor):
             else {}
         )
         a2ui_context = None
+        outbound_target: dict[str, Any] | None = None
         try:
+            outbound_target = extract_outbound_peer_extension(
+                config=self._a2a_config,
+                message_metadata=message_metadata,
+                effective_scope=scope,
+            )
             validate_a2a_part_media_types(
                 message_parts,
                 self._supported_input_modes,
@@ -189,7 +199,7 @@ class CognitionA2AExecutor(AgentExecutor):
 
             A2A_LIMIT_REJECTIONS_TOTAL.labels(direction="input", limit="message").inc()
             raise InvalidParamsError(message=str(exc)) from exc
-        except A2UIValidationError as exc:
+        except (A2UIValidationError, OutboundPeerValidationError) as exc:
             raise InvalidParamsError(message=str(exc)) from exc
         user_text = normalized.content or "(empty message)"
         persisted_message_id = message_id if self._message_id_idempotency else None
@@ -223,14 +233,8 @@ class CognitionA2AExecutor(AgentExecutor):
                                 "a2a_request_fingerprint"
                             ),
                             **(
-                                {
-                                    "outbound_a2a_target": context.call_context.state[
-                                        "outbound_a2a_target"
-                                    ]
-                                }
-                                if isinstance(
-                                    context.call_context.state.get("outbound_a2a_target"), dict
-                                )
+                                {"outbound_a2a_target": outbound_target}
+                                if outbound_target is not None
                                 else {}
                             ),
                             **(
@@ -244,6 +248,12 @@ class CognitionA2AExecutor(AgentExecutor):
             else:
                 if existing.context_id != context.context_id:
                     raise RuntimeTaskNotFoundError(context.task_id)
+                if outbound_target is not None and outbound_target != existing.metadata.get(
+                    "outbound_a2a_target"
+                ):
+                    raise InvalidParamsError(
+                        message="Continuation cannot change the task's bound outbound peer"
+                    )
                 execution = await self._runtime.continue_task(
                     ContinueTask(
                         task_id=existing.id,

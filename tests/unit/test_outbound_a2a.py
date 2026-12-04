@@ -25,6 +25,7 @@ from server.app.agent.outbound_a2a import (
 )
 from server.app.agent.runtime import DeepAgentRuntime, InterruptEvent, ToolResultEvent
 from server.app.llm.deep_agent_service import SessionAgentManager
+from server.app.protocols.a2a.outbound_peer import OUTBOUND_PEER_EXTENSION_URI
 from server.app.protocols.a2a.routes import mount_a2a_routes
 from server.app.settings import Settings
 from server.app.storage.artifact_store import MemoryArtifactStore
@@ -212,12 +213,36 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
         config_store = DefaultConfigStore(MemoryConfigRegistry())
         await config_store.upsert_agent(
             "assistant",
-            {"account": "acme"},
+            {"account": "acme", "api_client_id": "finbrief-backend"},
             {
                 "name": "assistant",
                 "system_prompt": "Helpful",
                 "mode": "primary",
-                "a2a": {"exposed": True, "default_input_modes": ["text/plain", "application/json"]},
+                "a2a": {
+                    "exposed": True,
+                    "default_input_modes": ["text/plain", "application/json"],
+                    "outbound_peer": {
+                        "enabled": True,
+                        "allowed_api_clients": ["finbrief-backend"],
+                    },
+                },
+            },
+        )
+        await config_store.upsert_agent(
+            "assistant",
+            {"account": "acme", "api_client_id": "other-client"},
+            {
+                "name": "assistant",
+                "system_prompt": "Helpful",
+                "mode": "primary",
+                "a2a": {
+                    "exposed": True,
+                    "default_input_modes": ["text/plain", "application/json"],
+                    "outbound_peer": {
+                        "enabled": True,
+                        "allowed_api_clients": ["finbrief-backend"],
+                    },
+                },
             },
         )
         settings = Settings.model_validate(
@@ -225,7 +250,7 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
                 "workspace_path": tmp_path,
                 "unsafe_local_execution": True,
                 "scoping_enabled": True,
-                "scope_keys": ["account"],
+                "scope_keys": ["account", "api_client_id"],
                 "outbound_a2a_enabled": True,
             }
         )
@@ -237,8 +262,9 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
             outbound_a2a_transport=transport,
         )
 
-        # Deterministic model: 1) call a2a_peer_send, 2) return summary after resume.
-        fake_model = _make_fake_model(
+        # Deterministic model: capture prompt messages to prove extension metadata is stripped!
+        seen_prompt_texts: list[str] = []
+        base_model = _make_fake_model(
             [
                 AIMessage(
                     content="",
@@ -253,6 +279,14 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
                 AIMessage(content="Partner approved and returned finding: ok."),
             ]
         )
+
+        class _InspectModel(type(base_model)):
+            def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+                for m in messages:
+                    seen_prompt_texts.append(str(getattr(m, "content", "")))
+                return super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+        fake_model = _InspectModel(messages=base_model.messages)
 
         async def _fake_resolve_model(self, **kwargs):
             return (fake_model, "mock", "mock-1", 25)
@@ -275,14 +309,49 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
         client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://cognition.local",
-            headers={"A2A-Version": "1.0", "X-Cognition-Scope-Account": "acme"},
+            headers={
+                "A2A-Version": "1.0",
+                "X-Cognition-Scope-Account": "acme",
+                "X-Cognition-Scope-Api-Client-Id": "finbrief-backend",
+            },
         )
 
         async with client, peer_client:
-            # 1. Start task bound to partner-a.example/a2a (model never receives URL).
+            # 0. Agent Card advertises the outbound-peer A2A extension.
+            card_resp = await client.get("/a2a/assistant/.well-known/agent-card.json")
+            assert card_resp.status_code == 200
+            ext_uris = [e["uri"] for e in card_resp.json()["capabilities"]["extensions"]]
+            assert OUTBOUND_PEER_EXTENSION_URI in ext_uris
+
+            # 0b. Unauthorized API client is rejected (-32602).
+            unauth = await client.post(
+                "/a2a/assistant",
+                headers={
+                    "X-Cognition-Scope-Api-Client-Id": "other-client",
+                    "A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI,
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": "r0",
+                    "method": "SendMessage",
+                    "params": {
+                        "message": {
+                            "messageId": "m-unauth",
+                            "role": "ROLE_USER",
+                            "metadata": {
+                                OUTBOUND_PEER_EXTENSION_URI: {"url": "https://partner-a.example/a2a"}
+                            },
+                            "parts": [{"text": "Unauthorized steer"}],
+                        }
+                    },
+                },
+            )
+            assert unauth.json()["error"]["code"] == -32602
+
+            # 1. Start task bound to partner-a.example/a2a via A2A extension (stripped from prompt).
             resp1 = await client.post(
                 "/a2a/assistant",
-                headers={"x-cognition-outbound-target-url": "https://partner-a.example/a2a"},
+                headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
                 json={
                     "jsonrpc": "2.0",
                     "id": "r1",
@@ -291,6 +360,9 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
                         "message": {
                             "messageId": "m-run-1",
                             "role": "ROLE_USER",
+                            "metadata": {
+                                OUTBOUND_PEER_EXTENSION_URI: {"url": "https://partner-a.example/a2a"}
+                            },
                             "parts": [{"text": "Ask partner for Q4 status"}],
                         }
                     },
@@ -301,16 +373,40 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
             assert task1["status"]["state"] == "TASK_STATE_AUTH_REQUIRED"
             assert len(peer.send_calls) == 1
             assert len(peer.get_calls) == 0
+            assert not any("partner-a.example" in txt for txt in seen_prompt_texts)
 
             # 2. Remote peer approves.
             peer.approved = True
 
-            # 3. Continue the task EVEN with a conflicting target header: write-once binding
-            #    must keep routing to partner-a.example/a2a (never other_peer) and must NOT
-            #    issue a second SendMessage!
+            # 3a. Continuation trying to switch to a different outbound peer MUST be rejected (-32602).
+            mismatch = await client.post(
+                "/a2a/assistant",
+                headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": "r2-bad",
+                    "method": "SendMessage",
+                    "params": {
+                        "message": {
+                            "messageId": "m-run-2-bad",
+                            "taskId": task1["id"],
+                            "contextId": task1["contextId"],
+                            "role": "ROLE_USER",
+                            "metadata": {
+                                OUTBOUND_PEER_EXTENSION_URI: {
+                                    "url": "https://attacker-other.example/a2a"
+                                }
+                            },
+                            "parts": [{"text": "Switch peer"}],
+                        }
+                    },
+                },
+            )
+            assert mismatch.json()["error"]["code"] == -32602
+
+            # 3b. Valid continuation resumes against the originally pinned target with 0 extra SendMessage!
             resp2 = await client.post(
                 "/a2a/assistant",
-                headers={"x-cognition-outbound-target-url": "https://attacker-other.example/a2a"},
                 json={
                     "jsonrpc": "2.0",
                     "id": "r2",
@@ -648,7 +744,12 @@ async def test_deep_agent_service_reads_mounted_workload_token_file(
         await cfg_store.upsert_agent(
             "assistant",
             {"org": "org1"},
-            {"name": "assistant", "system_prompt": "Helpful", "mode": "primary", "a2a": {"exposed": True}},
+            {
+                "name": "assistant",
+                "system_prompt": "Helpful",
+                "mode": "primary",
+                "a2a": {"exposed": True, "outbound_peer": {"enabled": True}},
+            },
         )
         settings = Settings.model_validate(
             {
@@ -719,13 +820,20 @@ async def test_deep_agent_service_reads_mounted_workload_token_file(
         async with gw_client, cli:
             r = await cli.post(
                 "/a2a/assistant",
-                headers={"x-cognition-outbound-target-url": "https://peer.example/a2a"},
+                headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
                 json={
                     "jsonrpc": "2.0",
                     "id": "wt-1",
                     "method": "SendMessage",
                     "params": {
-                        "message": {"messageId": "m-wt-1", "role": "ROLE_USER", "parts": [{"text": "go"}]}
+                        "message": {
+                            "messageId": "m-wt-1",
+                            "role": "ROLE_USER",
+                            "metadata": {
+                                OUTBOUND_PEER_EXTENSION_URI: {"url": "https://peer.example/a2a"}
+                            },
+                            "parts": [{"text": "go"}],
+                        }
                     },
                 },
             )

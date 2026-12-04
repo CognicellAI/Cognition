@@ -148,6 +148,23 @@ class A2UIConfig(BaseModel):
         )
 
 
+class OutboundPeerConfig(BaseModel):
+    """Optional per-Agent A2A 1.0 outbound-peer extension authorization."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=False)
+    allowed_api_clients: list[str] | None = Field(default=None)
+
+    @field_validator("allowed_api_clients")
+    @classmethod
+    def validate_clients(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        cleaned = [v.strip() for v in values if v.strip()]
+        return list(dict.fromkeys(cleaned))
+
+
 class A2ADiscoveryExtension(BaseModel):
     """Public, optional Agent Card metadata supplied by the builder."""
 
@@ -183,11 +200,16 @@ class A2AConfig(BaseModel):
     ) -> list[A2ADiscoveryExtension]:
         """Reserve runtime-owned extension URIs and reject ambiguous declarations."""
         uris = [item.uri for item in values]
-        if A2UI_EXTENSION_URI in uris or len(uris) != len(set(uris)):
+        if (
+            A2UI_EXTENSION_URI in uris
+            or "https://cognition.ai/extensions/outbound-peer/v1" in uris
+            or len(uris) != len(set(uris))
+        ):
             raise ValueError("Discovery extension URI is reserved or duplicated")
         return values
 
     a2ui: A2UIConfig | None = Field(default=None)
+    outbound_peer: OutboundPeerConfig | None = Field(default=None)
 
     @field_validator("default_input_modes", "default_output_modes")
     @classmethod
@@ -212,6 +234,8 @@ class A2AConfig(BaseModel):
             data.pop("discovery_extensions", None)
         if self.a2ui is None:
             data.pop("a2ui", None)
+        if self.outbound_peer is None:
+            data.pop("outbound_peer", None)
         return data
 
 

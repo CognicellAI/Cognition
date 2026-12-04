@@ -157,20 +157,6 @@ class _ScopedCallContextBuilder(DefaultServerCallContextBuilder):
         context.state["effective_scope"] = (
             _extract_scope(dict(request.headers), self._scope_keys) or {}
         )
-        outbound_url = request.headers.get("x-cognition-outbound-target-url")
-        if outbound_url:
-            outbound_did = request.headers.get("x-cognition-outbound-target-did")
-            outbound_idem = (
-                request.headers.get("x-cognition-outbound-idempotent-message-id", "")
-                .strip()
-                .lower()
-                in {"1", "true", "yes"}
-            )
-            context.state["outbound_a2a_target"] = {
-                "url": outbound_url.strip(),
-                **({"did": outbound_did.strip()} if outbound_did and outbound_did.strip() else {}),
-                **({"idempotent_message_id": True} if outbound_idem else {}),
-            }
         extensions, alias_used = _requested_extensions_from_headers(request.headers)
         context.state["a2a_requested_extensions"] = extensions
         context.state["a2a_extension_alias_used"] = alias_used
