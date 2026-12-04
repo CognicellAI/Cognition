@@ -105,6 +105,7 @@ def _mint_jwt(
     aud: str,
     sub: str,
     a2a: bool = False,
+    azp: str | None = None,
 ) -> str:
     now = int(time.time())
     payload: dict[str, Any] = {
@@ -114,6 +115,8 @@ def _mint_jwt(
         "iat": now,
         "exp": now + 3600,
     }
+    if azp is not None:
+        payload["azp"] = azp
     if a2a:
         payload.update(
             {
@@ -349,6 +352,8 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                     "AGS_MANAGEMENT_URL": mgmt_url,
                     "AGS_OUTBOUND_SIGNER_TOKEN_FILE": str(enf_signer_token_file),
                     "AGS_OUTBOUND_ALLOW_LOOPBACK": "true",
+                    "AGS_OUTBOUND_WORKLOAD_AUDIENCE": "kennelams-mcp-gateway",
+                    "AGS_OUTBOUND_WORKLOAD_AZP": "kennelams-cognition-workload",
                 },
             )
         )
@@ -380,7 +385,12 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
         op_jwt = _mint_jwt(priv_pem, aud="ags-mgmt", sub="operator")
         admin_jwt = _mint_jwt(priv_pem, aud="ags-mgmt", sub="admin")
         finbrief_jwt = _mint_jwt(priv_pem, aud="ags-mgmt", sub="finbrief-app")
-        cognition_a2a_jwt = _mint_jwt(priv_pem, aud="ags-a2a", sub="cognition-runtime", a2a=True)
+        cognition_workload_jwt = _mint_jwt(
+            priv_pem,
+            aud="kennelams-mcp-gateway",
+            sub="svc:cognition",
+            azp="kennelams-cognition-workload",
+        )
 
         async with httpx.AsyncClient(timeout=15.0) as http:
             # 4. Register bob-agent, enable Identity + OutboundA2aPolicy, and grant scoped proofs.
@@ -626,6 +636,9 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
             @gw_app.post("/outbound-a2a/{agent_id}/a2a")
             async def gw_outbound(agent_id: str, request: Request) -> Response:
                 body = await request.body()
+                # Mirror KennelAMS AgentgatewayPolicy: reject caller-supplied x-kennelams-* headers.
+                if any(k.lower().startswith("x-kennelams-") for k in request.headers.keys()):
+                    return Response(content=b"forbidden header", status_code=403)
                 fwd_headers = {
                     k: v
                     for k, v in request.headers.items()
@@ -634,11 +647,11 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
                         "authorization",
                         "content-type",
                         "a2a-version",
+                        "x-cognition-agent-id",
                         "x-outbound-target-url",
                         "x-outbound-target-did",
                     }
                 }
-                fwd_headers["x-kennelams-agent-id"] = agent_id
                 resp = await http.post(
                     f"{enf_url}/v1/outbound/agents/{agent_id}/a2a",
                     content=body,
@@ -656,7 +669,7 @@ async def test_gate4_live_cross_process_two_customer_governed_outbound_a2a(
             )
 
             async def _cognition_token() -> str:
-                return cognition_a2a_jwt
+                return cognition_workload_jwt
 
             transport = AgentgatewayOutboundA2aTransport(
                 "http://agentgateway.local/outbound-a2a",

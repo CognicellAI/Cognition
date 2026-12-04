@@ -603,3 +603,126 @@ async def test_agentgateway_outbound_transport_headers() -> None:
         assert headers["x-cognition-scope-org"] == "org1"
         assert body["method"] == "SendMessage"
         assert body["params"]["message"]["messageId"] == "msg-gw-1"
+
+
+@pytest.mark.asyncio
+async def test_deep_agent_service_reads_mounted_workload_token_file(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies DeepAgentStreamingService configures AgentgatewayOutboundA2aTransport with
+    COGNITION_OUTBOUND_A2A_WORKLOAD_TOKEN_FILE when outbound_a2a_gateway_url is set.
+    """
+    token_file = tmp_path / "workload.jwt"
+    token_file.write_text("initial-workload-jwt\n", encoding="utf-8")
+
+    captured_headers: list[dict[str, str]] = []
+    gw_app = FastAPI()
+
+    @gw_app.post("/outbound-a2a/assistant/a2a")
+    async def handle_gw(request: Request) -> JSONResponse:
+        body = await request.json()
+        captured_headers.append(dict(request.headers))
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"task": {"id": "t-1", "status": {"state": "TASK_STATE_COMPLETED"}}},
+            }
+        )
+
+    store = SqliteStorageBackend(
+        connection_string=str(tmp_path / "tok.db"),
+        workspace_path=str(tmp_path),
+    )
+    await store.initialize()
+    try:
+        cfg_store = DefaultConfigStore(MemoryConfigRegistry())
+        await cfg_store.upsert_agent(
+            "assistant",
+            {"org": "org1"},
+            {"name": "assistant", "system_prompt": "Helpful", "mode": "primary", "a2a": {"exposed": True}},
+        )
+        settings = Settings(
+            workspace_path=tmp_path,
+            unsafe_local_execution=True,
+            scoping_enabled=True,
+            scope_keys=["org"],
+            outbound_a2a_enabled=True,
+            outbound_a2a_gateway_url="http://gateway.local/outbound-a2a",
+            outbound_a2a_workload_token_file=token_file,
+        )
+        manager = SessionAgentManager(
+            settings=settings,
+            storage_backend=store,
+            config_store=cfg_store,
+            artifact_store=MemoryArtifactStore(),
+        )
+        fake_model = _make_fake_model(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "a2a_peer_send", "args": {"text": "hi"}, "id": "tc_wt_1"}],
+                ),
+                AIMessage(content="Done."),
+            ]
+        )
+
+        async def _fake_resolve(self, **kwargs):
+            return (fake_model, "mock", "mock-1", 25)
+
+        monkeypatch.setattr(
+            "server.app.llm.deep_agent_service.DeepAgentStreamingService._resolve_model",
+            _fake_resolve,
+        )
+
+        gw_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=gw_app),
+            base_url="http://gateway.local",
+        )
+        app = FastAPI()
+        await mount_a2a_routes(
+            app,
+            settings=settings,
+            config_store=cfg_store,
+            session_agent_manager=manager,
+            store=store,
+            version="0.17.3",
+            artifact_store=MemoryArtifactStore(),
+        )
+        cli = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://cognition.local",
+            headers={"A2A-Version": "1.0", "X-Cognition-Scope-Org": "org1"},
+        )
+
+        class _RedirectClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return gw_client
+
+            async def __aexit__(self, *args):
+                return None
+
+        monkeypatch.setattr("server.app.agent.outbound_a2a.httpx.AsyncClient", _RedirectClient)
+        async with gw_client, cli:
+            r = await cli.post(
+                "/a2a/assistant",
+                headers={"x-cognition-outbound-target-url": "https://peer.example/a2a"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": "wt-1",
+                    "method": "SendMessage",
+                    "params": {
+                        "message": {"messageId": "m-wt-1", "role": "ROLE_USER", "parts": [{"text": "go"}]}
+                    },
+                },
+            )
+            assert r.status_code == 200
+            assert r.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+            assert captured_headers[0]["authorization"] == "Bearer initial-workload-jwt"
+            assert captured_headers[0]["x-cognition-agent-id"] == "assistant"
+    finally:
+        await store.close()

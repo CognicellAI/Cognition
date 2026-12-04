@@ -672,8 +672,37 @@ class DeepAgentStreamingService:
                 )
 
                 if self.settings.outbound_a2a_gateway_url:
+                    token_file = (
+                        self.settings.outbound_a2a_workload_token_file
+                        or self.settings.mcp_workload_identity_token_file
+                    )
+                    raw_inline_token = (
+                        self.settings.outbound_a2a_workload_token
+                        or self.settings.mcp_workload_identity_token
+                    )
+
+                    async def _workload_token_provider() -> str | None:
+                        if token_file is not None:
+                            try:
+                                value = token_file.read_text(encoding="utf-8").strip()
+                                if value:
+                                    return value
+                            except OSError:
+                                pass
+                        if raw_inline_token is not None:
+                            raw_val = (
+                                raw_inline_token.get_secret_value()
+                                if hasattr(raw_inline_token, "get_secret_value")
+                                else str(raw_inline_token)
+                            )
+                            stripped = raw_val.strip()
+                            if stripped:
+                                return stripped
+                        return None
+
                     resolved_outbound_transport = AgentgatewayOutboundA2aTransport(
-                        str(self.settings.outbound_a2a_gateway_url)
+                        str(self.settings.outbound_a2a_gateway_url),
+                        bearer_token_provider=_workload_token_provider,
                     )
                 else:
                     resolved_outbound_transport = HttpA2aTransport()
