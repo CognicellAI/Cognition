@@ -223,6 +223,17 @@ class CognitionA2AExecutor(AgentExecutor):
                                 "a2a_request_fingerprint"
                             ),
                             **(
+                                {
+                                    "outbound_a2a_target": context.call_context.state[
+                                        "outbound_a2a_target"
+                                    ]
+                                }
+                                if isinstance(
+                                    context.call_context.state.get("outbound_a2a_target"), dict
+                                )
+                                else {}
+                            ),
+                            **(
                                 {"a2ui": a2ui_context.to_metadata()}
                                 if a2ui_context is not None
                                 else {}
@@ -554,17 +565,32 @@ class CognitionA2AExecutor(AgentExecutor):
                 ):
                     if run_span is not None:
                         run_span.add_event("cognition.hitl.interrupt")
+                    is_auth_required = (
+                        isinstance(event, InterruptEvent) and event.kind == "auth_required"
+                    )
+                    target_task_status = (
+                        TaskStatus.AUTH_REQUIRED if is_auth_required else TaskStatus.INPUT_REQUIRED
+                    )
+                    target_a2a_state = (
+                        TaskState.TASK_STATE_AUTH_REQUIRED
+                        if is_auth_required
+                        else TaskState.TASK_STATE_INPUT_REQUIRED
+                    )
+                    reason = (
+                        "Authorization required" if is_auth_required else "Human input required"
+                    )
                     _task, _run, _event = await self._runtime.transition(
                         execution.task,
                         execution.run,
                         RunStatus.INTERRUPTED,
-                        reason="Human input required",
+                        reason=reason,
+                        task_status=target_task_status,
                     )
                     await event_queue.enqueue_event(
                         _status_event(
                             execution,
-                            TaskState.TASK_STATE_INPUT_REQUIRED,
-                            "Human input required",
+                            target_a2a_state,
+                            reason,
                         )
                     )
                     return

@@ -25,6 +25,7 @@ from langgraph.store.sqlite.aio import AsyncSqliteStore
 from server.app.exceptions import SessionAlreadyExistsError
 from server.app.models import (
     Message,
+    OutboundA2aCallRecord,
     RunStatus,
     RuntimeTask,
     Session,
@@ -1363,6 +1364,93 @@ class SqliteStorageBackend:
             await self._store_context.__aexit__(None, None, None)
             self._store_context = None
             self._store = None
+
+    async def claim_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+        message_id: str,
+    ) -> tuple[OutboundA2aCallRecord, bool]:
+        now = now_utc_iso()
+        async with self._connection() as db:
+            cursor = await db.execute(
+                """
+                INSERT OR IGNORE INTO outbound_a2a_calls (
+                    thread_id, tool_call_id, message_id, status, external_task_id, result_json, created_at, updated_at
+                ) VALUES (?, ?, ?, 'pending_send', NULL, NULL, ?, ?)
+                """,
+                (thread_id, tool_call_id, message_id, now, now),
+            )
+            claimed = bool(cursor.rowcount == 1)
+        record = await self.get_outbound_a2a_call(thread_id, tool_call_id)
+        if record is None:
+            raise RuntimeError("Failed to read claimed outbound A2A call record")
+        return record, claimed
+
+    async def get_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+    ) -> OutboundA2aCallRecord | None:
+        async with self._connection() as db:
+            async with db.execute(
+                """
+                SELECT thread_id, tool_call_id, message_id, status, external_task_id, result_json, created_at, updated_at
+                FROM outbound_a2a_calls
+                WHERE thread_id = ? AND tool_call_id = ?
+                """,
+                (thread_id, tool_call_id),
+            ) as cursor:
+                row = await cursor.fetchone()
+        if row is None:
+            return None
+        return OutboundA2aCallRecord(
+            thread_id=str(row[0]),
+            tool_call_id=str(row[1]),
+            message_id=str(row[2]),
+            status=str(row[3]),
+            external_task_id=str(row[4]) if row[4] is not None else None,
+            result_json=json.loads(row[5]) if row[5] is not None else None,
+            created_at=str(row[6]),
+            updated_at=str(row[7]),
+        )
+
+    async def update_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+        *,
+        status: str,
+        external_task_id: str | None = None,
+        result_json: Any | None = None,
+    ) -> OutboundA2aCallRecord:
+        now = now_utc_iso()
+        async with self._connection() as db:
+            cursor = await db.execute(
+                """
+                UPDATE outbound_a2a_calls
+                SET status = ?,
+                    external_task_id = COALESCE(?, external_task_id),
+                    result_json = CASE WHEN ? THEN ? ELSE result_json END,
+                    updated_at = ?
+                WHERE thread_id = ? AND tool_call_id = ?
+                """,
+                (
+                    status,
+                    external_task_id,
+                    result_json is not None,
+                    json.dumps(result_json) if result_json is not None else None,
+                    now,
+                    thread_id,
+                    tool_call_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(f"Outbound A2A call not found: {thread_id}/{tool_call_id}")
+        record = await self.get_outbound_a2a_call(thread_id, tool_call_id)
+        if record is None:
+            raise RuntimeError("Failed to read updated outbound A2A call record")
+        return record
 
     # Health check
     async def health_check(self) -> dict[str, Any]:

@@ -447,6 +447,7 @@ class AgentTaskRuntime:
         *,
         reason: str | None = None,
         error_code: str | None = None,
+        task_status: TaskStatus | None = None,
     ) -> tuple[RuntimeTask, SessionRun, SessionEvent]:
         """Apply one persisted run/task transition through the shared state machine."""
         updated_run, event = await self.projection.transition_run_with_event(
@@ -454,6 +455,7 @@ class AgentTaskRuntime:
             status,
             reason=reason,
             error_code=error_code,
+            task_status=task_status,
         )
         updated_task = await self._require_task(
             task.id,

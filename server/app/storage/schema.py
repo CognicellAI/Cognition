@@ -519,6 +519,32 @@ Index("idx_artifacts_run_id", artifacts_table.c.run_id)
 Index("idx_artifacts_name", artifacts_table.c.name)
 
 
+# Outbound A2A calls table - durable state for idempotent pause/resume across restarts
+outbound_a2a_calls_table = Table(
+    "outbound_a2a_calls",
+    metadata,
+    Column("thread_id", String(100), primary_key=True),
+    Column("tool_call_id", String(128), primary_key=True),
+    Column("message_id", String(128), nullable=False),
+    Column("status", String(30), nullable=False),
+    Column("external_task_id", String(200)),
+    Column("result_json", _JsonbOrJson()),
+    Column(
+        "created_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    ),
+    Column(
+        "updated_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    ),
+)
+
+
 async def create_all_tables(engine: AsyncEngine) -> None:
     """Create all defined tables in the database.
 
@@ -582,6 +608,7 @@ __all__ = [
     "config_entities_table",
     "config_changes_table",
     "artifacts_table",
+    "outbound_a2a_calls_table",
     "create_all_tables",
     "drop_all_tables",
     "get_table_names",

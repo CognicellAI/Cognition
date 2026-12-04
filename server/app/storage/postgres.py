@@ -27,6 +27,7 @@ from psycopg_pool import AsyncConnectionPool
 from server.app.exceptions import SessionAlreadyExistsError
 from server.app.models import (
     Message,
+    OutboundA2aCallRecord,
     RunStatus,
     RuntimeTask,
     Session,
@@ -1429,6 +1430,100 @@ class PostgresStorageBackend:
                 pass
             self._store_context = None
             self._store = None
+
+    async def claim_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+        message_id: str,
+    ) -> tuple[OutboundA2aCallRecord, bool]:
+        now = now_utc()
+        async with self._connection() as conn:
+            inserted = await conn.fetchrow(
+                """
+                INSERT INTO outbound_a2a_calls (
+                    thread_id, tool_call_id, message_id, status, external_task_id, result_json, created_at, updated_at
+                ) VALUES ($1, $2, $3, 'pending_send', NULL, NULL, $4, $4)
+                ON CONFLICT (thread_id, tool_call_id) DO NOTHING
+                RETURNING *
+                """,
+                thread_id,
+                tool_call_id,
+                message_id,
+                now,
+            )
+            if inserted is not None:
+                return self._row_to_outbound_a2a_call(inserted), True
+            row = await conn.fetchrow(
+                "SELECT * FROM outbound_a2a_calls WHERE thread_id = $1 AND tool_call_id = $2",
+                thread_id,
+                tool_call_id,
+            )
+        if row is None:
+            raise RuntimeError("Failed to read claimed outbound A2A call record")
+        return self._row_to_outbound_a2a_call(row), False
+
+    async def get_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+    ) -> OutboundA2aCallRecord | None:
+        async with self._connection() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM outbound_a2a_calls WHERE thread_id = $1 AND tool_call_id = $2",
+                thread_id,
+                tool_call_id,
+            )
+        return self._row_to_outbound_a2a_call(row) if row is not None else None
+
+    async def update_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+        *,
+        status: str,
+        external_task_id: str | None = None,
+        result_json: Any | None = None,
+    ) -> OutboundA2aCallRecord:
+        now = now_utc()
+        async with self._connection() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE outbound_a2a_calls
+                SET status = $1,
+                    external_task_id = COALESCE($2, external_task_id),
+                    result_json = CASE WHEN $3::boolean THEN $4::jsonb ELSE result_json END,
+                    updated_at = $5
+                WHERE thread_id = $6 AND tool_call_id = $7
+                RETURNING *
+                """,
+                status,
+                external_task_id,
+                result_json is not None,
+                json.dumps(result_json) if result_json is not None else None,
+                now,
+                thread_id,
+                tool_call_id,
+            )
+        if row is None:
+            raise ValueError(f"Outbound A2A call not found: {thread_id}/{tool_call_id}")
+        return self._row_to_outbound_a2a_call(row)
+
+    @staticmethod
+    def _row_to_outbound_a2a_call(row: Any) -> OutboundA2aCallRecord:
+        raw_result = row["result_json"]
+        if isinstance(raw_result, str):
+            raw_result = json.loads(raw_result)
+        return OutboundA2aCallRecord(
+            thread_id=row["thread_id"],
+            tool_call_id=row["tool_call_id"],
+            message_id=row["message_id"],
+            status=row["status"],
+            external_task_id=row["external_task_id"],
+            result_json=raw_result,
+            created_at=_dt_iso(row["created_at"]) or now_utc().isoformat(),
+            updated_at=_dt_iso(row["updated_at"]) or now_utc().isoformat(),
+        )
 
     # Health check
     async def health_check(self) -> dict[str, Any]:

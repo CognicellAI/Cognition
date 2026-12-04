@@ -308,13 +308,14 @@ class StepCompleteEvent(AgentEvent):
 
 @dataclass
 class InterruptEvent(AgentEvent):
-    """Deep Agents is waiting for human approval before executing a tool."""
+    """Deep Agents is waiting for human/external approval before resuming a tool."""
 
     tool_call_id: str
     tool_name: str
     args: dict[str, Any]
     session_id: str | None = None
     action_requests: list[dict[str, Any]] = field(default_factory=list)
+    kind: str = "input_required"
 
 
 @dataclass
@@ -488,6 +489,16 @@ def _extract_interrupt_requests_from_update(update: Any) -> list[dict[str, Any]]
     for interrupt in interrupts:
         value = getattr(interrupt, "value", interrupt)
         if not isinstance(value, Mapping):
+            continue
+        if value.get("kind") == "auth_required":
+            requests.append(
+                {
+                    "kind": "auth_required",
+                    "id": getattr(interrupt, "id", None),
+                    "name": "a2a_peer_send",
+                    "args": dict(value),
+                }
+            )
             continue
         action_requests = value.get("action_requests")
         review_configs = value.get("review_configs") or []
@@ -1142,13 +1153,23 @@ class DeepAgentRuntime:
                         tool_call_id_str = (
                             str(tool_call_id_raw) if tool_call_id_raw is not None else ""
                         )
+                        interrupt_kind = (
+                            "auth_required"
+                            if any(r.get("kind") == "auth_required" for r in interrupt_requests)
+                            else "input_required"
+                        )
                         yield InterruptEvent(
                             tool_call_id=tool_call_id_str,
                             tool_name=str(action_name) if action_name is not None else "unknown",
                             args=dict(action_args) if isinstance(action_args, Mapping) else {},
                             action_requests=interrupt_requests,
+                            kind=interrupt_kind,
                         )
-                        yield StatusEvent(status="waiting_for_approval")
+                        yield StatusEvent(
+                            status="waiting_for_auth"
+                            if interrupt_kind == "auth_required"
+                            else "waiting_for_approval"
+                        )
                         return
 
                     todos = _extract_todos_from_update(data)

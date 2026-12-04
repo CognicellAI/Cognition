@@ -76,6 +76,9 @@ class CognitionContext:
     # Process-local invocation state. This field is supplied for every run and
     # is intentionally absent from durable checkpoints and manifests.
     sandbox_backend: Any | None = field(default=None, repr=False)
+    outbound_a2a_target: Any | None = field(default=None, repr=False)
+    outbound_a2a_transport: Any | None = field(default=None, repr=False)
+    outbound_a2a_store: Any | None = field(default=None, repr=False)
 
     @classmethod
     def from_scope(
@@ -89,6 +92,9 @@ class CognitionContext:
         metadata: dict[str, str] | None = None,
         request_deadline: int | None = None,
         sandbox_backend: Any | None = None,
+        outbound_a2a_target: Any | None = None,
+        outbound_a2a_transport: Any | None = None,
+        outbound_a2a_store: Any | None = None,
     ) -> CognitionContext:
         return cls(
             effective_scope=dict(scope or {}),
@@ -99,6 +105,9 @@ class CognitionContext:
             metadata=dict(metadata or {}),
             request_deadline=request_deadline,
             sandbox_backend=sandbox_backend,
+            outbound_a2a_target=outbound_a2a_target,
+            outbound_a2a_transport=outbound_a2a_transport,
+            outbound_a2a_store=outbound_a2a_store,
         )
 
 
@@ -210,6 +219,7 @@ class CognitionAgentParams:
     model_cache_key: str | None = None
     manifest_digest: str | None = None
     pinned_sandbox_profile_config: SandboxProfile | None = None
+    enable_outbound_a2a: bool = False
     # Internal session ownership hook; not an agent-definition/configuration field.
     _sandbox_acquirer: Callable[[str, Callable[[], Any]], Any] | None = field(
         default=None, repr=False
@@ -609,6 +619,12 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
             ))
 
     agent_tools = list(params.tools) if params.tools else []
+
+    if params.enable_outbound_a2a or settings.outbound_a2a_enabled:
+        if not any(getattr(tool, "name", None) == "a2a_peer_send" for tool in agent_tools):
+            from server.app.agent.outbound_a2a import create_a2a_peer_send_tool
+
+            agent_tools.append(create_a2a_peer_send_tool())
 
     if params.mcp_configs:
         from server.app.agent.mcp_client import (
