@@ -170,7 +170,7 @@ class HttpA2aTransport:
             async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
                 resp = await client.post(target.url, content=raw_body, headers=headers)
 
-        if resp.status_code in {401, 403, 404, 409, 422, 429}:
+        if resp.status_code in {400, 401, 403, 404, 409, 422, 429}:
             try:
                 body = resp.json()
                 if isinstance(body, dict) and body.get("error"):
@@ -289,7 +289,7 @@ class AgentgatewayOutboundA2aTransport:
             async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
                 resp = await client.post(target_endpoint, content=raw_body, headers=headers)
 
-        if resp.status_code in {401, 403, 404, 409, 422, 429}:
+        if resp.status_code in {400, 401, 403, 404, 409, 422, 429}:
             try:
                 body = resp.json()
                 if isinstance(body, dict) and body.get("error"):
