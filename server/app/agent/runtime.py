@@ -985,7 +985,8 @@ class DeepAgentRuntime:
             _active_delegations: set[str] = set()
             previous_todos: list[dict[str, Any]] = []
             emitted_initial_plan = False
-            interrupt_emitted = False
+            pending_interrupt: InterruptEvent | None = None
+
             async def graph_chunks() -> AsyncIterator[dict[str, Any]]:
                 with agent_run_trace_context(
                     trace_parent_span or self._trace_parent_span
@@ -1006,6 +1007,10 @@ class DeepAgentRuntime:
                                 graph_chunk = await pending
                             except StopAsyncIteration:
                                 return
+                            except GraphInterrupt:
+                                if pending_interrupt is None:
+                                    raise
+                                return
                             except asyncio.CancelledError:
                                 if tid not in self._aborted:
                                     raise
@@ -1025,6 +1030,9 @@ class DeepAgentRuntime:
                     self._aborted.discard(tid)
                     yield ErrorEvent(message="Execution was aborted", code="ABORTED")
                     return
+
+                if pending_interrupt is not None:
+                    continue
 
                 chunk_type: str = chunk.get("type", "")
                 ns: tuple[str, ...] = chunk.get("ns", ())
@@ -1144,8 +1152,7 @@ class DeepAgentRuntime:
                                     media_type="application/json",
                                 )
                     interrupt_requests = _extract_interrupt_requests_from_update(data)
-                    if interrupt_requests and not interrupt_emitted:
-                        interrupt_emitted = True
+                    if interrupt_requests:
                         first_request = interrupt_requests[0]
                         action_name = first_request.get("name")
                         tool_call_id_raw = first_request.get("id")
@@ -1158,19 +1165,14 @@ class DeepAgentRuntime:
                             if any(r.get("kind") == "auth_required" for r in interrupt_requests)
                             else "input_required"
                         )
-                        yield InterruptEvent(
+                        pending_interrupt = InterruptEvent(
                             tool_call_id=tool_call_id_str,
                             tool_name=str(action_name) if action_name is not None else "unknown",
                             args=dict(action_args) if isinstance(action_args, Mapping) else {},
                             action_requests=interrupt_requests,
                             kind=interrupt_kind,
                         )
-                        yield StatusEvent(
-                            status="waiting_for_auth"
-                            if interrupt_kind == "auth_required"
-                            else "waiting_for_approval"
-                        )
-                        return
+                        continue
 
                     todos = _extract_todos_from_update(data)
                     if todos is not None:
@@ -1311,6 +1313,16 @@ class DeepAgentRuntime:
                         if status and isinstance(status, str):
                             yield StatusEvent(status=status)
 
+            # A consumer can resume as soon as it sees the interrupt. Exhausting the
+            # graph stream first lets LangGraph finish writing its checkpoint.
+            if pending_interrupt is not None:
+                yield pending_interrupt
+                yield StatusEvent(
+                    status="waiting_for_auth"
+                    if pending_interrupt.kind == "auth_required"
+                    else "waiting_for_approval"
+                )
+                return
             yield DoneEvent()
 
         except GraphInterrupt as interrupt_exc:
