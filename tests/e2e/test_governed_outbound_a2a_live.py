@@ -51,8 +51,16 @@ from server.app.storage.sqlite import SqliteStorageBackend
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
 SIGNET_BIN = WORKSPACE_ROOT / "signet/target/debug/signet-core"
-AGS_MGMT_BIN = WORKSPACE_ROOT / "ags-governed-outbound-a2a/target/debug/ags-management"
-AGS_ENF_BIN = WORKSPACE_ROOT / "ags-governed-outbound-a2a/target/debug/ags-enforcement"
+AGS_MGMT_BIN = (
+    WORKSPACE_ROOT / "AgentGovernanceSystem/target/debug/ags-management"
+    if (WORKSPACE_ROOT / "AgentGovernanceSystem/target/debug/ags-management").exists()
+    else WORKSPACE_ROOT / "ags-governed-outbound-a2a/target/debug/ags-management"
+)
+AGS_ENF_BIN = (
+    WORKSPACE_ROOT / "AgentGovernanceSystem/target/debug/ags-enforcement"
+    if (WORKSPACE_ROOT / "AgentGovernanceSystem/target/debug/ags-enforcement").exists()
+    else WORKSPACE_ROOT / "ags-governed-outbound-a2a/target/debug/ags-enforcement"
+)
 
 
 def _free_port() -> int:
