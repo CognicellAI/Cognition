@@ -557,7 +557,7 @@ async def test_agentgateway_outbound_transport_headers() -> None:
 
     gateway_app = FastAPI()
 
-    @gateway_app.post("/outbound-a2a")
+    @gateway_app.post("/outbound-a2a/finbrief-agent/a2a")
     async def handle_gw(request: Request) -> JSONResponse:
         body = await request.json()
         captured.append((dict(request.headers), body))

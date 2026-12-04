@@ -274,16 +274,20 @@ class AgentgatewayOutboundA2aTransport:
             if token:
                 headers["Authorization"] = f"Bearer {token}"
 
+        target_endpoint = self._gateway_url.rstrip("/")
+        if target_endpoint.endswith("/outbound-a2a") and agent_name:
+            target_endpoint = f"{target_endpoint}/{agent_name}/a2a"
+
         if self._http_client is not None:
             resp = await self._http_client.post(
-                self._gateway_url,
+                target_endpoint,
                 content=raw_body,
                 headers=headers,
                 timeout=self._timeout_seconds,
             )
         else:
             async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
-                resp = await client.post(self._gateway_url, content=raw_body, headers=headers)
+                resp = await client.post(target_endpoint, content=raw_body, headers=headers)
 
         if resp.status_code in {401, 403, 404, 409, 422, 429}:
             try:
