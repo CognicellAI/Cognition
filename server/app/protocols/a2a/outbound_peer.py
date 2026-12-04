@@ -9,7 +9,7 @@ from pydantic import AnyHttpUrl, BaseModel, ConfigDict, ValidationError, field_v
 
 from server.app.agent.definition import A2AConfig
 
-OUTBOUND_PEER_EXTENSION_URI = "https://cognition.ai/extensions/outbound-peer/v1"
+OUTBOUND_PEER_EXTENSION_URI = "https://cognicellai.com/extensions/outbound-peer/v1"
 
 
 class OutboundPeerValidationError(ValueError):

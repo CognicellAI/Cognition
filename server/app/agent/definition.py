@@ -202,7 +202,7 @@ class A2AConfig(BaseModel):
         uris = [item.uri for item in values]
         if (
             A2UI_EXTENSION_URI in uris
-            or "https://cognition.ai/extensions/outbound-peer/v1" in uris
+            or "https://cognicellai.com/extensions/outbound-peer/v1" in uris
             or len(uris) != len(set(uris))
         ):
             raise ValueError("Discovery extension URI is reserved or duplicated")
