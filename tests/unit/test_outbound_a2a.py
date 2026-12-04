@@ -34,7 +34,7 @@ from server.app.storage.config_store import DefaultConfigStore
 from server.app.storage.sqlite import SqliteStorageBackend
 
 
-def _make_fake_model(responses: list[AIMessage]) -> Any:
+def _make_fake_model(responses: list[AIMessage], *, seen_prompt_texts: list[str] | None = None) -> Any:
     from langchain_core.messages import AIMessageChunk
     from langchain_core.outputs import ChatGenerationChunk
 
@@ -46,6 +46,8 @@ def _make_fake_model(responses: list[AIMessage]) -> Any:
             return self
 
         def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            if seen_prompt_texts is not None:
+                seen_prompt_texts.extend(str(message.content) for message in messages)
             chat_result = self._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
             msg = chat_result.generations[0].message
             assert isinstance(msg, AIMessage)
@@ -264,7 +266,7 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
 
         # Deterministic model: capture prompt messages to prove extension metadata is stripped!
         seen_prompt_texts: list[str] = []
-        base_model = _make_fake_model(
+        fake_model = _make_fake_model(
             [
                 AIMessage(
                     content="",
@@ -277,16 +279,10 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
                     ],
                 ),
                 AIMessage(content="Partner approved and returned finding: ok."),
-            ]
+            ],
+            seen_prompt_texts=seen_prompt_texts,
         )
 
-        class _InspectModel(type(base_model)):
-            def _stream(self, messages, stop=None, run_manager=None, **kwargs):
-                for m in messages:
-                    seen_prompt_texts.append(str(getattr(m, "content", "")))
-                return super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
-
-        fake_model = _InspectModel(messages=base_model.messages)
 
         async def _fake_resolve_model(self, **kwargs):
             return (fake_model, "mock", "mock-1", 25)
