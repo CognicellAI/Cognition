@@ -220,12 +220,14 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
                 "a2a": {"exposed": True, "default_input_modes": ["text/plain", "application/json"]},
             },
         )
-        settings = Settings(
-            workspace_path=tmp_path,
-            unsafe_local_execution=True,
-            scoping_enabled=True,
-            scope_keys=["account"],
-            outbound_a2a_enabled=True,
+        settings = Settings.model_validate(
+            {
+                "workspace_path": tmp_path,
+                "unsafe_local_execution": True,
+                "scoping_enabled": True,
+                "scope_keys": ["account"],
+                "outbound_a2a_enabled": True,
+            }
         )
         manager = SessionAgentManager(
             settings=settings,
@@ -365,10 +367,12 @@ async def test_outbound_a2a_direct_message_crash_replay_and_delivery_uncertain(t
                     AIMessage(content="Got direct reply."),
                 ]
             )
-            settings = Settings(
-                workspace_path=tmp_path,
-                unsafe_local_execution=True,
-                outbound_a2a_enabled=True,
+            settings = Settings.model_validate(
+                {
+                    "workspace_path": tmp_path,
+                    "unsafe_local_execution": True,
+                    "outbound_a2a_enabled": True,
+                }
             )
             checkpointer = await store.get_checkpointer()
             created = await create_cognition_agent(
@@ -505,10 +509,12 @@ async def test_outbound_a2a_early_wakeup_and_working_poll(tmp_path) -> None:
                     AIMessage(content="Finished after poll."),
                 ]
             )
-            settings = Settings(
-                workspace_path=tmp_path,
-                unsafe_local_execution=True,
-                outbound_a2a_enabled=True,
+            settings = Settings.model_validate(
+                {
+                    "workspace_path": tmp_path,
+                    "unsafe_local_execution": True,
+                    "outbound_a2a_enabled": True,
+                }
             )
             checkpointer = await store.get_checkpointer()
             created = await create_cognition_agent(
@@ -643,14 +649,16 @@ async def test_deep_agent_service_reads_mounted_workload_token_file(
             {"org": "org1"},
             {"name": "assistant", "system_prompt": "Helpful", "mode": "primary", "a2a": {"exposed": True}},
         )
-        settings = Settings(
-            workspace_path=tmp_path,
-            unsafe_local_execution=True,
-            scoping_enabled=True,
-            scope_keys=["org"],
-            outbound_a2a_enabled=True,
-            outbound_a2a_gateway_url="http://gateway.local/outbound-a2a",
-            outbound_a2a_workload_token_file=token_file,
+        settings = Settings.model_validate(
+            {
+                "workspace_path": tmp_path,
+                "unsafe_local_execution": True,
+                "scoping_enabled": True,
+                "scope_keys": ["org"],
+                "outbound_a2a_enabled": True,
+                "outbound_a2a_gateway_url": "http://gateway.local/outbound-a2a",
+                "outbound_a2a_workload_token_file": token_file,
+            }
         )
         manager = SessionAgentManager(
             settings=settings,
