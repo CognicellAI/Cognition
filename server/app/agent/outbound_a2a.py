@@ -8,6 +8,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote
 
 import httpx
 import structlog
@@ -262,8 +263,9 @@ class AgentgatewayOutboundA2aTransport:
         }
         if target.did:
             headers["x-outbound-target-did"] = target.did
-        if agent_name:
-            headers["x-cognition-agent-id"] = agent_name
+        agent_id = (effective_scope or {}).get("agent_id") or agent_name
+        if agent_id:
+            headers["x-cognition-agent-id"] = agent_id
         if run_id:
             headers["x-cognition-run-id"] = run_id
         if effective_scope:
@@ -275,8 +277,10 @@ class AgentgatewayOutboundA2aTransport:
                 headers["Authorization"] = f"Bearer {token}"
 
         target_endpoint = self._gateway_url.rstrip("/")
-        if target_endpoint.endswith("/outbound-a2a") and agent_name:
-            target_endpoint = f"{target_endpoint}/{agent_name}/a2a"
+        if target_endpoint.endswith("/outbound-a2a") and agent_id:
+            if agent_id in {".", ".."}:
+                raise ValueError("Invalid scoped gateway agent identifier")
+            target_endpoint = f"{target_endpoint}/{quote(agent_id, safe='')}/a2a"
 
         if self._http_client is not None:
             resp = await self._http_client.post(

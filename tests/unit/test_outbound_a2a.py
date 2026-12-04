@@ -687,9 +687,9 @@ async def test_agentgateway_outbound_transport_headers() -> None:
             ),
             message_id="msg-gw-1",
             parts=[{"data": {"hello": "world"}}],
-            agent_name="finbrief-agent",
+            agent_name="runtime-name-for-finbrief",
             run_id="run-123",
-            effective_scope={"org": "org1", "tenant": "ten1"},
+            effective_scope={"agent_id": "finbrief-agent", "org": "org1", "tenant": "ten1"},
         )
         assert res.state == "completed"
         assert res.task_id == "t-gw-1"
