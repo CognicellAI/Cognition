@@ -23,7 +23,7 @@ from server.app.agent.outbound_a2a import (
     HttpA2aTransport,
     OutboundA2aTarget,
 )
-from server.app.agent.runtime import DeepAgentRuntime, InterruptEvent
+from server.app.agent.runtime import DeepAgentRuntime, InterruptEvent, ToolResultEvent
 from server.app.llm.deep_agent_service import SessionAgentManager
 from server.app.protocols.a2a.routes import mount_a2a_routes
 from server.app.settings import Settings
@@ -403,6 +403,7 @@ async def test_outbound_a2a_direct_message_crash_replay_and_delivery_uncertain(t
             assert len(peer.send_calls) == 1
             rec = await store.get_outbound_a2a_call("th-direct-1", "tc_direct_1")
             assert rec is not None and rec.status == "completed"
+            assert rec.result_json is not None
             assert rec.result_json["result"]["kind"] == "message"
 
             # 2. Crash-after-DB-commit replay: re-invoking with the exact same (thread_id, tool_call_id)
@@ -472,7 +473,7 @@ async def test_outbound_a2a_direct_message_crash_replay_and_delivery_uncertain(t
                 context=ctx_lost,
             )
             events3 = [e async for e in rt3.astream_events({"messages": [{"role": "user", "content": "lost"}]}, thread_id="th-lost-1")]
-            tool_results = [e for e in events3 if type(e).__name__ == "ToolResultEvent"]
+            tool_results = [e for e in events3 if isinstance(e, ToolResultEvent)]
             assert any("delivery_uncertain" in r.output for r in tool_results)
             assert len(peer.send_calls) == 1  # Did NOT blindly resend!
     finally:
