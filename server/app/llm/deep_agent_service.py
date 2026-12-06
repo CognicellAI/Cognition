@@ -781,6 +781,28 @@ class DeepAgentStreamingService:
             _audit_context_event(context_event)
             yield context_event
 
+            middleware = list(agent_cfg.middleware or [])
+            if outbound_target_obj is not None and self.settings.outbound_a2a_middleware:
+                from importlib.metadata import entry_points
+
+                plugins = entry_points(group="cognition.outbound_peer", name=self.settings.outbound_a2a_middleware)
+                if len(plugins) != 1:
+                    raise RuntimeError("Configured outbound peer middleware is unavailable or ambiguous")
+                # Only deployment-installed code runs here. Each bound run gets its own instance.
+                from server.app.agent.outbound_a2a import create_a2a_peer_send_tool
+
+                peer_tool = next((tool for tool in (custom_tools or []) if getattr(tool, "name", None) == "a2a_peer_send"), None)
+                if peer_tool is None:
+                    peer_tool = create_a2a_peer_send_tool()
+                denied_tools = set(agent_cfg.excluded_tools or []) | set(agent_cfg.blocked_tools or []) | set(self.settings.blocked_tools or [])
+                plugin = None
+                if peer_tool.name not in denied_tools:
+                    plugin = next(iter(plugins)).load()(invocation_context, peer_tool, frozenset(denied_tools))
+                if plugin is not None:
+                    if peer_tool not in (custom_tools or []):
+                        custom_tools = [*(custom_tools or []), peer_tool]
+                    middleware.append(plugin)
+
             agent_params = CognitionAgentParams(
                 project_path=project_path,
                 model=model,
@@ -807,7 +829,7 @@ class DeepAgentStreamingService:
                 context_policy=agent_cfg.context_policy,
                 excluded_tools=agent_cfg.excluded_tools,
                 blocked_tools=agent_cfg.blocked_tools,
-                middleware=agent_cfg.middleware,
+                middleware=middleware,
                 mcp_configs=agent_cfg.mcp_configs or None,
                 mcp_oauth_repository=self._mcp_oauth_repository,
                 mcp_readiness_repository=self._mcp_readiness_repository,

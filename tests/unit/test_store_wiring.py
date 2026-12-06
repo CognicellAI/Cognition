@@ -83,6 +83,25 @@ class TestMemoryStorageBackendStore:
 
 class TestSqliteStorageBackendStore:
     @pytest.mark.asyncio
+    async def test_concurrent_first_use_shares_storage_resources(self, tmp_path):
+        import asyncio
+
+        from server.app.storage.sqlite import SqliteStorageBackend
+
+        backend = SqliteStorageBackend("state.db", str(tmp_path))
+        await backend.initialize()
+        try:
+            cache_a, cache_b, saver_a, saver_b = await asyncio.gather(
+                backend.get_store(), backend.get_store(),
+                backend.get_checkpointer(), backend.get_checkpointer(),
+            )
+            assert cache_a is cache_b and saver_a is saver_b
+            await asyncio.gather(*(saver_a.aget_tuple({"configurable": {"thread_id": name}})
+                                   for name in ("first", "second")))
+        finally:
+            await backend.close()
+
+    @pytest.mark.asyncio
     async def test_get_store_returns_async_sqlite_store(self, tmp_path: Any):
         from langgraph.store.sqlite.aio import AsyncSqliteStore
 

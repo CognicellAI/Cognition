@@ -839,3 +839,34 @@ async def test_deep_agent_service_reads_mounted_workload_token_file(
             assert captured_headers[0]["x-cognition-agent-id"] == "assistant"
     finally:
         await store.close()
+
+@pytest.mark.parametrize("gateway", [False, True])
+async def test_extended_card_binds_exact_request_bytes_and_matches_reply(gateway: bool) -> None:
+    import hashlib
+
+    requests: list[bytes] = []
+    bad_id = False
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        raw = request.content
+        rpc = json.loads(raw)
+        requests.append(raw)
+        assert rpc["method"] == "GetExtendedAgentCard"
+        assert request.url.host == ("gateway.test" if gateway else "peer.test")
+        if gateway:
+            assert request.headers["x-outbound-target-did"] == "did:example:peer"
+        return httpx.Response(200, json={"jsonrpc":"2.0", "id":"wrong" if bad_id else rpc["id"], "result":{"capabilities":{}}})
+
+    from server.app.agent.outbound_a2a import OutboundA2aPeerError
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        transport = AgentgatewayOutboundA2aTransport("https://gateway.test/outbound-a2a", http_client=client) if gateway else HttpA2aTransport(http_client=client)
+        target = OutboundA2aTarget("https://peer.test/a2a", "did:example:peer")
+        for _ in range(2):
+            result = await transport.get_extended_agent_card(target=target)
+            assert result.card == {"capabilities":{}}
+            assert result.request_sha256 == hashlib.sha256(requests[-1]).hexdigest()
+        assert requests[0] != requests[1]
+        bad_id = True
+        with pytest.raises(OutboundA2aPeerError):
+            await transport.get_extended_agent_card(target=target)

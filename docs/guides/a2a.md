@@ -262,3 +262,24 @@ values for its parameters. Cognition advertises each as optional. Reading the
 card requires no extension negotiation. Request handlers and authentication
 retain their existing behavior. Omit the list or pass an empty list to remove
 these declarations when replacing the agent's A2A configuration.
+
+## Authenticated outbound peer discovery
+
+A deployment can install a Python package that registers a factory under the
+`cognition.outbound_peer` entry point and select it with
+`COGNITION_OUTBOUND_A2A_MIDDLEWARE`. For a run with a bound outbound peer,
+Cognition calls the factory with the invocation context, governed send tool and
+denied tool names. Return a fresh middleware instance for this invocation, or
+`None` to decline. Existing deployments can leave the setting unset.
+
+The context's outbound transport exposes `get_extended_agent_card`. It returns
+the unverified card and SHA-256 digest of the exact request bytes. The adapter
+verifies the peer identity, caller and response binding before presenting
+actions. Actions delegate through the existing peer tool so its limits and
+continuation handling apply. The host binds the destination through the
+authorized A2A peer extension.
+
+Installed middleware compatible with command-backed MicroVM file tools may
+declare `requires_bounded_files = False`. Every custom instance must explicitly
+opt in. Agent permissions, execution approvals and child file policy still
+select the bounded transport when required.

@@ -15,6 +15,10 @@ operator-configured template. Accept two scopes using the same provider ID,
 fixed-endpoint standalone use, denial of foreign paths and missing scope,
 and downstream RC image verification. See the deployment guide.
 
+## Outbound authenticated agent cards
+
+Layer 4/6 integration target: an optional transport operation returns the peer’s extended Agent Card and the digest of the transmitted request. Existing send-only transports remain compatible. Verify direct and gateway byte binding, per-run middleware isolation, and rejection of mismatched responses.
+
 ## Public discovery extensions
 
 Layer 6 feature, small effort. Builders can declare optional data-only extensions
@@ -207,6 +211,10 @@ See AGENTS.md for category definitions, DoD requirements, and precedence rules.
 ---
 
 ## Bug Fixes
+
+- **SQLite concurrent session startup (layer 2).** Enable checkpoint WAL during database initialization and serialize acquisition of shared LangGraph storage resources. Tested with simultaneous first-use sessions.
+
+- **MicroVM file transport with runtime middleware (layers 3–4).** Preserve shell-backed file tools when every installed middleware explicitly declares compatibility and agent and child policies permit it. Covered by the mixed-middleware cases in `test_microvm_graph_selects_file_transport`.
 
 - **PostgreSQL upgrades (Layer 2).** Startup checks the Alembic revision before opening the runtime pool. Revision 008 accepts both historical metadata column types. [Populated database regression](tests/integration/test_postgres_upgrade.py)
 - **First-turn quick start (Layers 4 and 6).** The standalone OpenAI example grants the seeded provider an explicit model, endpoint and credential. [Documented first-turn regression](tests/integration/test_readme_quickstart.py)
