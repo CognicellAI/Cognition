@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
 from collections.abc import Awaitable, Callable
@@ -137,7 +138,67 @@ def parse_a2a_jsonrpc_result(payload: dict[str, Any]) -> OutboundA2aResult:
     )
 
 
-class HttpA2aTransport:
+@dataclass(frozen=True)
+class ExtendedPeerCard:
+    """An unverified card and the digest of the exact request sent by this client."""
+
+    card: dict[str, Any]
+    request_sha256: str
+
+
+class _PeerCardTransport:
+    async def _exchange(
+        self,
+        target: OutboundA2aTarget,
+        raw_body: bytes,
+        *,
+        agent_name: str | None,
+        run_id: str | None,
+        effective_scope: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def _post(
+        self,
+        target: OutboundA2aTarget,
+        rpc: dict[str, Any],
+        *,
+        agent_name: str | None = None,
+        run_id: str | None = None,
+        effective_scope: dict[str, str] | None = None,
+    ) -> OutboundA2aResult:
+        raw = json.dumps(rpc, separators=(",", ":")).encode("utf-8")
+        response = await self._exchange(
+            target, raw, agent_name=agent_name, run_id=run_id, effective_scope=effective_scope
+        )
+        return parse_a2a_jsonrpc_result(response)
+
+    async def get_extended_agent_card(
+        self,
+        *,
+        target: OutboundA2aTarget,
+        agent_name: str | None = None,
+        run_id: str | None = None,
+        effective_scope: dict[str, str] | None = None,
+    ) -> ExtendedPeerCard:
+        """Fetch a personalized card over the same authenticated route as peer messages."""
+        rpc_id = str(uuid.uuid4())
+        raw = json.dumps(
+            {"jsonrpc": "2.0", "id": rpc_id, "method": "GetExtendedAgentCard", "params": {}},
+            separators=(",", ":"),
+        ).encode()
+        response = await self._exchange(
+            target, raw, agent_name=agent_name, run_id=run_id, effective_scope=effective_scope
+        )
+        if response.get("jsonrpc") != "2.0" or response.get("id") != rpc_id or "error" in response:
+            raise OutboundA2aPeerError("Invalid extended card response")
+        card = response.get("result")
+        if not isinstance(card, dict) or not isinstance(card.get("capabilities"), dict):
+            raise OutboundA2aPeerError("Peer did not return an Agent Card")
+        return ExtendedPeerCard(card, hashlib.sha256(raw).hexdigest())
+
+
+class HttpA2aTransport(_PeerCardTransport):
     """Direct A2A 1.0 JSON-RPC HTTP transport (used without AGS or with custom headers)."""
 
     def __init__(
@@ -145,14 +206,22 @@ class HttpA2aTransport:
         *,
         http_client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 30.0,
-        header_provider: Callable[[OutboundA2aTarget, bytes], Awaitable[dict[str, str]]] | None = None,
+        header_provider: Callable[[OutboundA2aTarget, bytes], Awaitable[dict[str, str]]]
+        | None = None,
     ) -> None:
         self._http_client = http_client
         self._timeout_seconds = timeout_seconds
         self._header_provider = header_provider
 
-    async def _post_rpc(self, target: OutboundA2aTarget, rpc: dict[str, Any]) -> OutboundA2aResult:
-        raw_body = json.dumps(rpc, separators=(",", ":")).encode("utf-8")
+    async def _exchange(
+        self,
+        target: OutboundA2aTarget,
+        raw_body: bytes,
+        *,
+        agent_name: str | None,
+        run_id: str | None,
+        effective_scope: dict[str, str] | None,
+    ) -> dict[str, Any]:
         headers = {
             "Content-Type": "application/a2a+json",
             "A2A-Version": "1.0",
@@ -175,7 +244,7 @@ class HttpA2aTransport:
             try:
                 body = resp.json()
                 if isinstance(body, dict) and body.get("error"):
-                    return parse_a2a_jsonrpc_result(body)
+                    return body
             except Exception:
                 pass
             raise OutboundA2aPeerError(
@@ -186,7 +255,7 @@ class HttpA2aTransport:
         body = resp.json()
         if not isinstance(body, dict):
             raise OutboundA2aPeerError("A2A peer returned non-object JSON")
-        return parse_a2a_jsonrpc_result(body)
+        return body
 
     async def send_message(
         self,
@@ -210,7 +279,7 @@ class HttpA2aTransport:
                 }
             },
         }
-        return await self._post_rpc(target, rpc)
+        return await self._post(target, rpc)
 
     async def get_task(
         self,
@@ -227,10 +296,10 @@ class HttpA2aTransport:
             "method": "GetTask",
             "params": {"id": external_task_id},
         }
-        return await self._post_rpc(target, rpc)
+        return await self._post(target, rpc)
 
 
-class AgentgatewayOutboundA2aTransport:
+class AgentgatewayOutboundA2aTransport(_PeerCardTransport):
     """Deployment transport routing outbound A2A calls through Agentgateway -> AGS."""
 
     def __init__(
@@ -246,16 +315,15 @@ class AgentgatewayOutboundA2aTransport:
         self._timeout_seconds = timeout_seconds
         self._bearer_token_provider = bearer_token_provider
 
-    async def _post_gateway(
+    async def _exchange(
         self,
-        *,
         target: OutboundA2aTarget,
-        rpc: dict[str, Any],
+        raw_body: bytes,
+        *,
         agent_name: str | None,
         run_id: str | None,
         effective_scope: dict[str, str] | None,
-    ) -> OutboundA2aResult:
-        raw_body = json.dumps(rpc, separators=(",", ":")).encode("utf-8")
+    ) -> dict[str, Any]:
         headers: dict[str, str] = {
             "Content-Type": "application/a2a+json",
             "A2A-Version": "1.0",
@@ -297,7 +365,7 @@ class AgentgatewayOutboundA2aTransport:
             try:
                 body = resp.json()
                 if isinstance(body, dict) and body.get("error"):
-                    return parse_a2a_jsonrpc_result(body)
+                    return body
             except Exception:
                 pass
             raise OutboundA2aPeerError(
@@ -308,7 +376,7 @@ class AgentgatewayOutboundA2aTransport:
         body = resp.json()
         if not isinstance(body, dict):
             raise OutboundA2aPeerError("Outbound gateway returned non-object JSON")
-        return parse_a2a_jsonrpc_result(body)
+        return body
 
     async def send_message(
         self,
@@ -332,7 +400,7 @@ class AgentgatewayOutboundA2aTransport:
                 }
             },
         }
-        return await self._post_gateway(
+        return await self._post(
             target=target,
             rpc=rpc,
             agent_name=agent_name,
@@ -355,7 +423,7 @@ class AgentgatewayOutboundA2aTransport:
             "method": "GetTask",
             "params": {"id": external_task_id},
         }
-        return await self._post_gateway(
+        return await self._post(
             target=target,
             rpc=rpc,
             agent_name=agent_name,

@@ -403,6 +403,11 @@ class Settings(BaseSettings):
         alias="COGNITION_OUTBOUND_A2A_ENABLED",
         description="Enable the generic outbound A2A peer invocation tool for bound runs.",
     )
+    outbound_a2a_middleware: str | None = Field(
+        default=None,
+        alias="COGNITION_OUTBOUND_A2A_MIDDLEWARE",
+        description="Operator-selected installed cognition.outbound_peer middleware entry point for bound tasks.",
+    )
     outbound_a2a_gateway_url: str | None = Field(
         default=None,
         alias="COGNITION_OUTBOUND_A2A_GATEWAY_URL",

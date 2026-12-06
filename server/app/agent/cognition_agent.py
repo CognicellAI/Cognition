@@ -514,7 +514,12 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
         and "execute" not in agent_interrupt_on
         and not agent_permissions
         and not any(_child_requires_bounded_files(child) for child in raw_subagents)
-        and not params.middleware
+        # Middleware may observe or restrict file operations. Each installed
+        # instance must explicitly declare compatibility with shell-backed files.
+        and all(
+            getattr(middleware, "requires_bounded_files", True) is False
+            for middleware in (params.middleware or ())
+        )
     )
     construct_sandbox = partial(_create_sandbox,
         project_path,

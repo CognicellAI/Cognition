@@ -6,6 +6,7 @@ database engine. Supports sessions, messages, and checkpoint persistence.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from collections.abc import AsyncIterator
@@ -84,6 +85,8 @@ class SqliteStorageBackend:
         # Ensure directory exists
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
+        self._langgraph_resources_lock = asyncio.Lock()
+
         # Checkpointer state
         self._checkpointer: AsyncSqliteSaver | None = None
         self._checkpointer_context: Any | None = None
@@ -135,6 +138,9 @@ class SqliteStorageBackend:
         # Use sync engine to create schema in our database
         sync_engine = create_engine(f"sqlite:///{self.db_path}")
         with sync_engine.begin() as conn:
+            # LangGraph uses WAL for checkpoints. Set it before concurrent runs
+            # can hold read transactions and contend on the journal-mode switch.
+            conn.exec_driver_sql("PRAGMA journal_mode=WAL").close()
             metadata.create_all(conn)
 
         logger.info(
@@ -1334,36 +1340,40 @@ class SqliteStorageBackend:
     # Checkpointer operations
     async def get_checkpointer(self) -> BaseCheckpointSaver:
         """Get the SQLite checkpointer."""
-        if self._checkpointer:
+        async with self._langgraph_resources_lock:
+            if self._checkpointer:
+                return self._checkpointer
+
+            self._checkpointer_context = AsyncSqliteSaver.from_conn_string(str(self.db_path))
+            self._checkpointer = observe_checkpointer(await self._checkpointer_context.__aenter__())
+
             return self._checkpointer
-
-        self._checkpointer_context = AsyncSqliteSaver.from_conn_string(str(self.db_path))
-        self._checkpointer = observe_checkpointer(await self._checkpointer_context.__aenter__())
-
-        return self._checkpointer
 
     async def close_checkpointer(self) -> None:
         """Close the checkpointer connection."""
-        if self._checkpointer_context:
-            await self._checkpointer_context.__aexit__(None, None, None)
-            self._checkpointer_context = None
-            self._checkpointer = None
+        async with self._langgraph_resources_lock:
+            if self._checkpointer_context:
+                await self._checkpointer_context.__aexit__(None, None, None)
+                self._checkpointer_context = None
+                self._checkpointer = None
 
     async def get_store(self) -> BaseStore | None:
         """Get the SQLite store for cross-thread agent memory."""
-        if self._store:
-            return self._store
+        async with self._langgraph_resources_lock:
+            if self._store:
+                return self._store
 
-        self._store_context = AsyncSqliteStore.from_conn_string(str(self.db_path))
-        self._store = await self._store_context.__aenter__()
-        return self._store
+            self._store_context = AsyncSqliteStore.from_conn_string(str(self.db_path))
+            self._store = await self._store_context.__aenter__()
+            return self._store
 
     async def close_store(self) -> None:
         """Close the store connection."""
-        if self._store_context:
-            await self._store_context.__aexit__(None, None, None)
-            self._store_context = None
-            self._store = None
+        async with self._langgraph_resources_lock:
+            if self._store_context:
+                await self._store_context.__aexit__(None, None, None)
+                self._store_context = None
+                self._store = None
 
     async def claim_outbound_a2a_call(
         self,

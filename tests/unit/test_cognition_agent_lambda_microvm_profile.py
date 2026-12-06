@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -167,6 +168,18 @@ async def test_required_initializer_reaches_sdk_with_exact_scope(tmp_path):
 
 @pytest.mark.parametrize("policy, inherited", [
     ({}, True),
+    ({"middleware": [SimpleNamespace(requires_bounded_files=False)]}, True),
+    ({"middleware": [SimpleNamespace(requires_bounded_files=False), object()]}, False),
+    ({"middleware": [object(), SimpleNamespace(requires_bounded_files=False)]}, False),
+    ({"middleware": [SimpleNamespace(requires_bounded_files=False),
+                     SimpleNamespace(requires_bounded_files=True)]}, False),
+    ({"middleware": [SimpleNamespace(requires_bounded_files=0)]}, False),
+    ({"middleware": [SimpleNamespace(requires_bounded_files=False)],
+      "interrupt_on": {"execute": True}}, False),
+    ({"middleware": [SimpleNamespace(requires_bounded_files=False)],
+      "permissions": [{"operations": ["write"], "paths": ["/data/**"], "mode": "deny"}]}, False),
+    ({"middleware": [SimpleNamespace(requires_bounded_files=False)],
+      "subagents": [{"name": "reader", "system_prompt": "Read files.", "tools": []}]}, False),
     ({"blocked_tools": ["execute"]}, True),
     ({"excluded_tools": ["execute"]}, True),
     ({"interrupt_on": {"execute": True}}, False),
