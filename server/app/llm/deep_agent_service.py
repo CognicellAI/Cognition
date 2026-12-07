@@ -829,7 +829,7 @@ class DeepAgentStreamingService:
                 context_policy=agent_cfg.context_policy,
                 excluded_tools=agent_cfg.excluded_tools,
                 blocked_tools=agent_cfg.blocked_tools,
-                middleware=middleware,
+                middleware=middleware or None,
                 mcp_configs=agent_cfg.mcp_configs or None,
                 mcp_oauth_repository=self._mcp_oauth_repository,
                 mcp_readiness_repository=self._mcp_readiness_repository,
