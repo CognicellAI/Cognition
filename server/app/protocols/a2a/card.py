@@ -16,6 +16,7 @@ from server.app.protocols.a2a.a2ui import (
     A2UI_MEDIA_TYPE,
     build_agent_card_extension_params,
 )
+from server.app.protocols.a2a.outbound_peer import OUTBOUND_PEER_EXTENSION_URI
 from server.app.protocols.a2a.security import A2ACardSecurity
 
 logger = structlog.get_logger(__name__)
@@ -100,6 +101,15 @@ def build_agent_card_for_agent(
                 description="Generates interactive UI using A2UI v1.0.",
                 required=False,
                 params=build_agent_card_extension_params(),
+            )
+        )
+    if agent.a2a.outbound_peer is not None and agent.a2a.outbound_peer.enabled:
+        extensions.append(
+            AgentExtension(
+                uri=OUTBOUND_PEER_EXTENSION_URI,
+                description="Binds an authorized per-task outbound A2A 1.0 peer target.",
+                required=False,
+                params={"version": "1.0"},
             )
         )
 

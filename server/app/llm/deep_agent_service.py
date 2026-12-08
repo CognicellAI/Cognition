@@ -414,6 +414,7 @@ class DeepAgentStreamingService:
         mcp_oauth_repository: Any | None = None,
         mcp_readiness_repository: Any | None = None,
         artifact_store: Any | None = None,
+        outbound_a2a_transport: Any | None = None,
     ) -> None:
         self.settings = settings
         self.storage_backend = create_storage_backend(settings)
@@ -422,6 +423,7 @@ class DeepAgentStreamingService:
         self._mcp_oauth_repository = mcp_oauth_repository
         self._mcp_readiness_repository = mcp_readiness_repository
         self._artifact_store = artifact_store
+        self._outbound_a2a_transport = outbound_a2a_transport
 
     def _get_runtime_resolver(self) -> RuntimeResolver:
         if self._runtime_resolver is None:
@@ -618,6 +620,7 @@ class DeepAgentStreamingService:
             effective_scope = _effective_session_scope(session, scope)
             manifest_digest = ""
             pinned_manifest: Mapping[str, Any] | None = None
+            pinned_run = None
             if run_id is not None:
                 pinned_run = await self.storage_backend.get_run(
                     run_id,
@@ -627,6 +630,82 @@ class DeepAgentStreamingService:
                     raise RuntimeError("Pinned run manifest was not found at exact scope")
                 manifest_digest = pinned_run.manifest_digest
                 pinned_manifest = pinned_run.runtime_manifest
+
+            outbound_target_obj = None
+            raw_outbound_target: Any = None
+            if pinned_run is not None and pinned_run.task_id is not None:
+                pinned_task = await self.storage_backend.get_task(
+                    pinned_run.task_id,
+                    effective_scope or {},
+                )
+                if pinned_task is not None:
+                    raw_outbound_target = pinned_task.metadata.get("outbound_a2a_target")
+            if raw_outbound_target is None and session is not None:
+                raw_json = session.metadata.get("outbound_a2a_target_json")
+                if isinstance(raw_json, str) and raw_json:
+                    raw_outbound_target = json.loads(raw_json)
+            if isinstance(raw_outbound_target, Mapping) and raw_outbound_target.get("url"):
+                from server.app.agent.outbound_a2a import OutboundA2aTarget
+
+                outbound_target_obj = OutboundA2aTarget(
+                    url=str(raw_outbound_target["url"]),
+                    did=(
+                        str(raw_outbound_target["did"])
+                        if raw_outbound_target.get("did")
+                        else None
+                    ),
+                    idempotent_message_id=bool(
+                        raw_outbound_target.get(
+                            "idempotent_message_id",
+                            self.settings.outbound_a2a_peer_idempotent_message_id,
+                        )
+                    ),
+                )
+
+            resolved_outbound_transport = self._outbound_a2a_transport
+            if resolved_outbound_transport is None and (
+                outbound_target_obj is not None or self.settings.outbound_a2a_enabled
+            ):
+                from server.app.agent.outbound_a2a import (
+                    AgentgatewayOutboundA2aTransport,
+                    HttpA2aTransport,
+                )
+
+                if self.settings.outbound_a2a_gateway_url:
+                    token_file = (
+                        self.settings.outbound_a2a_workload_token_file
+                        or self.settings.mcp_workload_identity_token_file
+                    )
+                    raw_inline_token = (
+                        self.settings.outbound_a2a_workload_token
+                        or self.settings.mcp_workload_identity_token
+                    )
+
+                    async def _workload_token_provider() -> str | None:
+                        if token_file is not None:
+                            try:
+                                value = token_file.read_text(encoding="utf-8").strip()
+                                if value:
+                                    return value
+                            except OSError:
+                                pass
+                        if raw_inline_token is not None:
+                            raw_val = (
+                                raw_inline_token.get_secret_value()
+                                if hasattr(raw_inline_token, "get_secret_value")
+                                else str(raw_inline_token)
+                            )
+                            stripped = raw_val.strip()
+                            if stripped:
+                                return stripped
+                        return None
+
+                    resolved_outbound_transport = AgentgatewayOutboundA2aTransport(
+                        str(self.settings.outbound_a2a_gateway_url),
+                        bearer_token_provider=_workload_token_provider,
+                    )
+                else:
+                    resolved_outbound_transport = HttpA2aTransport()
 
             a2ui_context = _a2ui_context_from_metadata(
                 pinned_run.metadata if run_id is not None and pinned_run is not None else {}
@@ -682,6 +761,9 @@ class DeepAgentStreamingService:
                 agent_name=session.agent_name if session else None,
                 metadata=session.metadata if session else None,
                 request_deadline=request_deadline,
+                outbound_a2a_target=outbound_target_obj,
+                outbound_a2a_transport=resolved_outbound_transport,
+                outbound_a2a_store=self.storage_backend,
             )
 
             context_policy = _effective_context_policy(
@@ -698,6 +780,28 @@ class DeepAgentStreamingService:
             )
             _audit_context_event(context_event)
             yield context_event
+
+            middleware = list(agent_cfg.middleware or [])
+            if outbound_target_obj is not None and self.settings.outbound_a2a_middleware:
+                from importlib.metadata import entry_points
+
+                plugins = entry_points(group="cognition.outbound_peer", name=self.settings.outbound_a2a_middleware)
+                if len(plugins) != 1:
+                    raise RuntimeError("Configured outbound peer middleware is unavailable or ambiguous")
+                # Only deployment-installed code runs here. Each bound run gets its own instance.
+                from server.app.agent.outbound_a2a import create_a2a_peer_send_tool
+
+                peer_tool = next((tool for tool in (custom_tools or []) if getattr(tool, "name", None) == "a2a_peer_send"), None)
+                if peer_tool is None:
+                    peer_tool = create_a2a_peer_send_tool()
+                denied_tools = set(agent_cfg.excluded_tools or []) | set(agent_cfg.blocked_tools or []) | set(self.settings.blocked_tools or [])
+                plugin = None
+                if peer_tool.name not in denied_tools:
+                    plugin = next(iter(plugins)).load()(invocation_context, peer_tool, frozenset(denied_tools))
+                if plugin is not None:
+                    if peer_tool not in (custom_tools or []):
+                        custom_tools = [*(custom_tools or []), peer_tool]
+                    middleware.append(plugin)
 
             agent_params = CognitionAgentParams(
                 project_path=project_path,
@@ -725,12 +829,15 @@ class DeepAgentStreamingService:
                 context_policy=agent_cfg.context_policy,
                 excluded_tools=agent_cfg.excluded_tools,
                 blocked_tools=agent_cfg.blocked_tools,
-                middleware=agent_cfg.middleware,
+                middleware=middleware or None,
                 mcp_configs=agent_cfg.mcp_configs or None,
                 mcp_oauth_repository=self._mcp_oauth_repository,
                 mcp_readiness_repository=self._mcp_readiness_repository,
                 scope=effective_scope,
                 config_store=self._get_config_store(),
+                enable_outbound_a2a=bool(
+                    self.settings.outbound_a2a_enabled or outbound_target_obj is not None
+                ),
                 publication_agent_name=session.agent_name if session else None,
                 publication_agent_source=(
                     str(pinned_manifest["agent"]["source"])
@@ -767,10 +874,27 @@ class DeepAgentStreamingService:
             if manager:
                 manager.register_runtime(session_id, runtime)
 
-            # Build message input (system prompt already embedded in agent graph)
+            # Build message input (or resume a pending auth_required LangGraph interrupt)
             if a2ui_context is not None:
                 content = f"{content}\n\n{build_generation_prompt(a2ui_context)}"
             messages = self._build_messages(content, None)
+            run_input: dict[str, Any] | Any = {"messages": messages}
+            if hasattr(agent.agent, "aget_state"):
+                try:
+                    snapshot = await agent.agent.aget_state(
+                        {"configurable": {"thread_id": thread_id}}
+                    )
+                    pending_interrupts = getattr(snapshot, "interrupts", ()) or ()
+                    if any(
+                        isinstance(getattr(intr, "value", None), Mapping)
+                        and getattr(intr, "value", {}).get("kind") == "auth_required"
+                        for intr in pending_interrupts
+                    ):
+                        from langgraph.types import Command
+
+                        run_input = Command(resume={"resumed": True, "input": content})
+                except Exception:
+                    pass
 
             acc = StreamAccumulator()
             usage_aggregator = ProviderUsageAggregator(
@@ -783,7 +907,7 @@ class DeepAgentStreamingService:
                 try:
                     async for event in _with_execution_timeout(
                         _with_a2ui_output(
-                            runtime.astream_events({"messages": messages}, thread_id=thread_id),
+                            runtime.astream_events(run_input, thread_id=thread_id),
                             runtime,
                             a2ui_context,
                             thread_id,
@@ -1245,6 +1369,7 @@ class SessionAgentManager:
         mcp_oauth_repository: Any | None = None,
         mcp_readiness_repository: Any | None = None,
         artifact_store: Any | None = None,
+        outbound_a2a_transport: Any | None = None,
     ) -> None:
         """Initialize the session manager.
 
@@ -1261,6 +1386,7 @@ class SessionAgentManager:
         self._mcp_oauth_repository = mcp_oauth_repository
         self._mcp_readiness_repository = mcp_readiness_repository
         self._artifact_store = artifact_store
+        self._outbound_a2a_transport = outbound_a2a_transport
         self._services: dict[str, DeepAgentStreamingService] = {}
         self._project_paths: dict[str, str] = {}
         self._service_access: dict[str, float] = {}
@@ -1304,6 +1430,7 @@ class SessionAgentManager:
             mcp_oauth_repository=self._mcp_oauth_repository,
             mcp_readiness_repository=self._mcp_readiness_repository,
             artifact_store=self._artifact_store,
+            outbound_a2a_transport=self._outbound_a2a_transport,
         )
         if self._storage_backend is not None:
             service.storage_backend = self._storage_backend

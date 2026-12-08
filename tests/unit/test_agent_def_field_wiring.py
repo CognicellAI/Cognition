@@ -127,6 +127,7 @@ async def _run(
     from server.app.settings import Settings
 
     s = MagicMock(spec=Settings)
+    s.outbound_a2a_enabled = False
     s.workspace_path = Path(session.workspace_path)
     service = DeepAgentStreamingService(s)
     mock_storage = MagicMock()
@@ -253,6 +254,7 @@ class TestNoAgentDef:
         agent_def = AgentDefinition(name="test-agent", system_prompt="scoped")
 
         settings = MagicMock(spec=Settings)
+        settings.outbound_a2a_enabled = False
         settings.workspace_path = Path(session.workspace_path)
         service = DeepAgentStreamingService(settings)
         mock_config_store = MagicMock()
@@ -301,6 +303,7 @@ class TestNoAgentDef:
         )
 
         settings = MagicMock(spec=Settings)
+        settings.outbound_a2a_enabled = False
         settings.workspace_path = Path(session.workspace_path)
         service = DeepAgentStreamingService(settings)
         mock_config_store = MagicMock()
@@ -788,6 +791,7 @@ class TestSubagentWiring:
         )
 
         s = MagicMock(spec=Settings)
+        s.outbound_a2a_enabled = False
         s.workspace_path = tmp_path
         service = DeepAgentStreamingService(s)
 

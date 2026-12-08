@@ -32,6 +32,7 @@ from server.app.agent.runtime import (
     DelegationEvent,
     DoneEvent,
     ErrorEvent,
+    InterruptEvent,
     StatusEvent,
     TokenEvent,
     ToolCallEvent,
@@ -478,3 +479,24 @@ class TestErrorHandling:
         assert len(error_events) == 1
         assert error_events[0].code == "RUNTIME_ERROR"
         assert "something went wrong" in error_events[0].message
+
+
+@pytest.mark.asyncio
+async def test_interrupt_is_published_after_graph_finishes_checkpointing() -> None:
+    checkpoint_saved = False
+
+    async def chunks() -> AsyncIterator[dict[str, Any]]:
+        nonlocal checkpoint_saved
+        yield {"type": "updates", "data": {"__interrupt__": [{"kind": "auth_required"}]}}
+        checkpoint_saved = True
+
+    agent = MagicMock()
+    agent.astream.return_value = chunks()
+    runtime = DeepAgentRuntime(agent=agent, checkpointer=MagicMock(), thread_id="paused")
+    events = []
+    async for event in runtime.astream_events("start"):
+        assert checkpoint_saved
+        events.append(event)
+    assert len(events) == 2
+    assert isinstance(events[0], InterruptEvent) and events[0].kind == "auth_required"
+    assert isinstance(events[1], StatusEvent) and events[1].status == "waiting_for_auth"

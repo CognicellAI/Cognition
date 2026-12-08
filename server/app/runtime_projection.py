@@ -223,6 +223,7 @@ class RuntimeProjectionService:
         reason: str | None = None,
         error_code: str | None = None,
         session_status: SessionStatus | None = None,
+        task_status: TaskStatus | None = None,
     ) -> tuple[SessionRun, SessionEvent]:
         """Transition a run and return the durable transition event."""
         async with self.store.transaction(run.effective_scope) as store:
@@ -261,19 +262,19 @@ class RuntimeProjectionService:
                 if current.status != run.status:
                     raise ActiveRunConflictError(current)
                 effective_status = status
-                task_status = _task_status_for_run(status)
-                if run.task_id is not None and task_status is not None:
+                target_task_status = task_status if task_status is not None else _task_status_for_run(status)
+                if run.task_id is not None and target_task_status is not None:
                     current_task = await store.get_task(run.task_id, run.effective_scope)
                     if current_task is not None and current_task.current_run_id not in {None, run.id}:
                         raise ActiveRunConflictError(current)
                     if current_task is not None and TaskStatus.is_terminal(current_task.status):
                         effective_status = _run_status_for_task(current_task.status)
-                    elif current_task is not None and current_task.status != task_status:
+                    elif current_task is not None and current_task.status != target_task_status:
                         updated_task = await store.update_task(
                             run.task_id,
                             run.effective_scope,
                             expected_statuses={current_task.status},
-                            status=task_status,
+                            status=target_task_status,
                             current_run_id=run.id,
                             last_run_id=run.id,
                             status_reason=reason,

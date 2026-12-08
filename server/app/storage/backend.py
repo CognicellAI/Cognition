@@ -26,6 +26,7 @@ from langgraph.store.base import BaseStore
 
 from server.app.models import (
     Message,
+    OutboundA2aCallRecord,
     RunStatus,
     RuntimeTask,
     Session,
@@ -472,6 +473,35 @@ class RuntimeStore(Protocol):
         """List runtime events for a session using cursor-style filters."""
         ...
 
+    async def claim_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+        message_id: str,
+    ) -> tuple[OutboundA2aCallRecord, bool]:
+        """Atomically create or return an outbound A2A call record."""
+        ...
+
+    async def get_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+    ) -> OutboundA2aCallRecord | None:
+        """Fetch an outbound A2A call record by thread and tool call ID."""
+        ...
+
+    async def update_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+        *,
+        status: str,
+        external_task_id: str | None = None,
+        result_json: Any | None = None,
+    ) -> OutboundA2aCallRecord:
+        """Update status/result of an outbound A2A call record."""
+        ...
+
 
 @runtime_checkable
 class StorageBackend(Protocol):
@@ -815,6 +845,35 @@ class StorageBackend(Protocol):
         ...
 
     # Lifecycle operations
+    async def claim_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+        message_id: str,
+    ) -> tuple[OutboundA2aCallRecord, bool]:
+        """Atomically create or return an outbound A2A call record."""
+        ...
+
+    async def get_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+    ) -> OutboundA2aCallRecord | None:
+        """Fetch an outbound A2A call record by thread and tool call ID."""
+        ...
+
+    async def update_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+        *,
+        status: str,
+        external_task_id: str | None = None,
+        result_json: Any | None = None,
+    ) -> OutboundA2aCallRecord:
+        """Update status/result of an outbound A2A call record."""
+        ...
+
     async def initialize(self) -> None:
         """Initialize the backend (create tables, connections, etc.)."""
         ...

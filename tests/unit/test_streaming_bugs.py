@@ -64,6 +64,7 @@ def _make_settings(
     from server.app.settings import Settings
 
     s = MagicMock(spec=Settings)
+    s.outbound_a2a_enabled = False
     # These remain in Settings (infrastructure config)
     s.persistence_backend = "memory"
     s.workspace_path = Path("/tmp/ws")

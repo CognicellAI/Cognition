@@ -23,6 +23,7 @@ from langgraph.store.memory import InMemoryStore
 from server.app.exceptions import SessionAlreadyExistsError
 from server.app.models import (
     Message,
+    OutboundA2aCallRecord,
     RunStatus,
     RuntimeTask,
     Session,
@@ -71,6 +72,7 @@ class MemoryStorageBackend:
         self._runs: dict[str, SessionRun] = {}
         self._events: dict[str, SessionEvent] = {}
         self._event_sequences: dict[str, int] = {}
+        self._outbound_a2a_calls: dict[tuple[str, str], OutboundA2aCallRecord] = {}
         self._checkpointer: InMemorySaver | None = None
         self._store: InMemoryStore | None = None
 
@@ -87,7 +89,7 @@ class MemoryStorageBackend:
         async with self._transaction_lock:
             view = copy(self)
             view._transaction_view = True
-            tables = ("_session_requests", "_sessions", "_runs", "_tasks", "_events", "_event_sequences", "_messages")
+            tables = ("_session_requests", "_sessions", "_runs", "_tasks", "_events", "_event_sequences", "_messages", "_outbound_a2a_calls")
             originals = {table: deepcopy(getattr(self, table)) for table in tables}
             for table, rows in originals.items():
                 setattr(view, table, deepcopy(rows))
@@ -888,6 +890,58 @@ class MemoryStorageBackend:
         if self._store is None:
             self._store = InMemoryStore()
         return self._store
+
+    # Outbound A2A call tracking
+    async def claim_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+        message_id: str,
+    ) -> tuple[OutboundA2aCallRecord, bool]:
+        key = (thread_id, tool_call_id)
+        existing = self._outbound_a2a_calls.get(key)
+        if existing is not None:
+            return copy(existing), False
+        now = now_utc_iso()
+        record = OutboundA2aCallRecord(
+            thread_id=thread_id,
+            tool_call_id=tool_call_id,
+            message_id=message_id,
+            status="pending_send",
+            created_at=now,
+            updated_at=now,
+        )
+        self._outbound_a2a_calls[key] = record
+        return copy(record), True
+
+    async def get_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+    ) -> OutboundA2aCallRecord | None:
+        existing = self._outbound_a2a_calls.get((thread_id, tool_call_id))
+        return copy(existing) if existing is not None else None
+
+    async def update_outbound_a2a_call(
+        self,
+        thread_id: str,
+        tool_call_id: str,
+        *,
+        status: str,
+        external_task_id: str | None = None,
+        result_json: Any | None = None,
+    ) -> OutboundA2aCallRecord:
+        key = (thread_id, tool_call_id)
+        existing = self._outbound_a2a_calls.get(key)
+        if existing is None:
+            raise ValueError(f"Outbound A2A call not found: {thread_id}/{tool_call_id}")
+        existing.status = status
+        if external_task_id is not None:
+            existing.external_task_id = external_task_id
+        if result_json is not None:
+            existing.result_json = result_json
+        existing.updated_at = now_utc_iso()
+        return copy(existing)
 
     # Health check
     async def health_check(self) -> dict[str, Any]:

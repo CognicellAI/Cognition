@@ -398,6 +398,36 @@ class Settings(BaseSettings):
         alias="COGNITION_MCP_OUTBOUND_TRANSPORT_ENABLED",
         description="Explicitly permit remote MCP transport for Agent-owned MCP servers.",
     )
+    outbound_a2a_enabled: bool = Field(
+        default=False,
+        alias="COGNITION_OUTBOUND_A2A_ENABLED",
+        description="Enable the generic outbound A2A peer invocation tool for bound runs.",
+    )
+    outbound_a2a_middleware: str | None = Field(
+        default=None,
+        alias="COGNITION_OUTBOUND_A2A_MIDDLEWARE",
+        description="Operator-selected installed cognition.outbound_peer middleware entry point for bound tasks.",
+    )
+    outbound_a2a_gateway_url: str | None = Field(
+        default=None,
+        alias="COGNITION_OUTBOUND_A2A_GATEWAY_URL",
+        description="Optional internal outbound A2A proxy/gateway URL for deployment-governed egress.",
+    )
+    outbound_a2a_peer_idempotent_message_id: bool = Field(
+        default=False,
+        alias="COGNITION_OUTBOUND_A2A_PEER_IDEMPOTENT_MESSAGE_ID",
+        description="Default flag indicating whether outbound A2A peers guarantee messageId deduplication.",
+    )
+    outbound_a2a_workload_token_file: Path | None = Field(
+        default=None,
+        alias="COGNITION_OUTBOUND_A2A_WORKLOAD_TOKEN_FILE",
+        description="Path to the mounted workload bearer token file used when calling the outbound A2A gateway.",
+    )
+    outbound_a2a_workload_token: str | None = Field(
+        default=None,
+        alias="COGNITION_OUTBOUND_A2A_WORKLOAD_TOKEN",
+        description="Inline workload bearer token used when calling the outbound A2A gateway.",
+    )
     vertex_project: str | None = Field(default=None, alias="COGNITION_VERTEX_PROJECT")
     provider_bindings: dict[str, ProviderBinding] = Field(default_factory=dict, alias="COGNITION_PROVIDER_BINDINGS")
     mcp_bindings: list[McpBinding] = Field(default_factory=list, alias="COGNITION_MCP_BINDINGS")

@@ -432,3 +432,17 @@ class ExecutionResult:
     output: str
     exit_code: int
     duration_ms: int | None = None
+
+
+@dataclass
+class OutboundA2aCallRecord:
+    """Durable state for one idempotent outbound A2A tool invocation."""
+
+    thread_id: str
+    tool_call_id: str
+    message_id: str
+    status: str
+    created_at: str
+    updated_at: str
+    external_task_id: str | None = None
+    result_json: Any | None = None
