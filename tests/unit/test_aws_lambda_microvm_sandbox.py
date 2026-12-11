@@ -499,6 +499,37 @@ class TestLambdaMicroVmSandboxAdapter:
         assert "teardown_failed" in sandbox.runtime_metadata["lifecycle_phases"]
         assert "secret-token" not in str(sandbox.runtime_metadata)
 
+    @pytest.mark.parametrize("operation", ["terminate_microvm", "get_microvm"])
+    @pytest.mark.parametrize(
+        ("code", "message", "expected"),
+        [
+            ("ResourceNotFoundException", "MicroVM not found: mv-123", "complete"),
+            ("ResourceNotFoundException", "MicroVM not found: mv-other", "failed"),
+            ("AccessDeniedException", "MicroVM not found: mv-123", "failed"),
+        ],
+    )
+    def test_terminate_when_provider_reports_missing_vm(
+        self, operation: str, code: str, message: str, expected: str
+    ) -> None:
+        client = FakeLambdaMicroVmsClient()
+        sandbox = LambdaMicroVmSandbox(
+            image_identifier=IMAGE_ARN, client=client, http_client=FakeHttpClient()
+        )
+        sandbox.execute("true")
+        error = FakeAwsError(code)
+        error.response["Error"]["Message"] = message
+        with patch.object(client, operation, side_effect=error) as request:
+            sandbox.terminate()
+            assert sandbox.runtime_metadata["teardown_status"] == expected
+            assert f"teardown_{expected}" in sandbox.runtime_metadata["lifecycle_phases"]
+            if expected == "complete":
+                sandbox.terminate()
+                assert sandbox.runtime_metadata["status"] == "TERMINATED"
+                assert "teardown_error_code" not in sandbox.runtime_metadata
+            else:
+                assert sandbox.runtime_metadata["teardown_error_code"] == code
+            request.assert_called_once_with(microvmIdentifier="mv-123")
+
     def test_terminate_is_idempotent_after_verified_terminal_state(self) -> None:
         client = FakeLambdaMicroVmsClient()
         http_client = FakeHttpClient()
