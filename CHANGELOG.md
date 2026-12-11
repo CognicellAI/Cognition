@@ -9,6 +9,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-11
+
+### Added
+
+- Agents can call a peer bound to the current A2A task when the operator enables `COGNITION_OUTBOUND_A2A_ENABLED`. Cognition records call progress and can pause for peer authorization and resume the task. Outbound invocation is disabled by default.
+- A deployment can install middleware to discover a bound peer’s authenticated extended Agent Card. Existing send-only transports remain compatible. See the [outbound peer discovery guide](docs/guides/a2a.md#authenticated-outbound-peer-discovery).
+
+### Fixed
+
+- Cognition finishes writing the checkpoint before announcing an approval interrupt, so clients can resume as soon as they receive it.
+- Concurrent first-use SQLite sessions now share the checkpoint and Store connections safely.
+- Lambda MicroVM teardown now completes when AWS explicitly identifies the tracked VM as missing. A permission error or a response naming a different VM still records a failed teardown.
+- Lambda MicroVMs can keep the native shell-backed file tools when all installed middleware declares compatibility and Agent and child policies permit them.
+
+### Upgrade notes
+
+- Before starting 0.18.0 against an existing PostgreSQL database, run `cognition db upgrade` with the target version. Alembic revision 012 adds durable outbound call state and is required even when outbound A2A is disabled. See the [deployment guide](docs/guides/deployment.md).
+
 ## [0.17.3] — 2026-11-30
 
 ### Fixed
