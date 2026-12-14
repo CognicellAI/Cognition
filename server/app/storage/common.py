@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from server.app.models import (
     Message,
+    OutboundA2aCallRecord,
     RunStatus,
     RuntimeTask,
     Session,
@@ -34,6 +35,31 @@ def effective_scope_key(scope: dict[str, str] | None) -> str:
     """Return a stable non-secret hash for exact-scope database indexes."""
     canonical = json.dumps(scope or {}, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def peer_record(row: Any) -> OutboundA2aCallRecord:
+    """Decode the same outbound record shape on SQLite and PostgreSQL."""
+    values = dict(row)
+    if isinstance(values["result_json"], str):
+        values["result_json"] = json.loads(values["result_json"])
+    for name in ("created_at", "updated_at"):
+        if isinstance(values[name], datetime):
+            values[name] = values[name].isoformat()
+    return OutboundA2aCallRecord(**values)
+
+
+def check_peer_claim(existing: OutboundA2aCallRecord, call: OutboundA2aCallRecord) -> None:
+    """Never adopt unowned calls or allow different work under an existing key."""
+    if existing.task_id is None:
+        raise ValueError("Legacy outbound call requires reconciliation")
+    if (
+        existing.operation_id, existing.scope_key, existing.session_id, existing.task_id,
+        existing.tool_call_id, existing.target_digest, existing.request_digest,
+    ) != (
+        call.operation_id, call.scope_key, call.session_id, call.task_id,
+        call.tool_call_id, call.target_digest, call.request_digest,
+    ):
+        raise ValueError("Outbound operation conflicts with the original request")
 
 
 def inherited_scope_candidates(scope: dict[str, str] | None) -> list[dict[str, str]]:

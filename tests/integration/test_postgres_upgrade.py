@@ -117,3 +117,42 @@ async def test_bootstrap_only_empty_cognition_schema(database: str, tmp_path: Pa
     finally:
         await backend.close()
         await conn.close()
+
+
+async def test_upgrade_peer_calls_012(database: str, tmp_path: Path) -> None:
+    """A legacy peer result belongs to its session but cannot be reused by a task."""
+    from server.app.storage.common import effective_scope_key
+
+    result = upgrade(database, "012")
+    assert result.returncode == 0, result.stdout + result.stderr
+    conn = await asyncpg.connect(database)
+    try:
+        await conn.execute("""
+            DROP TABLE outbound_a2a_calls;
+            CREATE TABLE outbound_a2a_calls (
+                thread_id VARCHAR(100), tool_call_id VARCHAR(128), message_id VARCHAR(128),
+                status VARCHAR(30), external_task_id VARCHAR(200), result_json JSONB,
+                created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now(),
+                PRIMARY KEY (thread_id, tool_call_id)
+            );
+            INSERT INTO outbound_a2a_calls(thread_id,tool_call_id,message_id,status,result_json)
+            VALUES ('t','call','mid','completed','{"result":"old"}');
+        """)
+        await conn.execute("""
+            INSERT INTO sessions(id,workspace_path,thread_id,status,config,scopes,scope_key,metadata,agent_name)
+            VALUES ('s','/workspace','t','idle','{}','{}',$1,'{}','example')
+        """, effective_scope_key({}))
+    finally:
+        await conn.close()
+    result = upgrade(database, "head")
+    assert result.returncode == 0, result.stdout + result.stderr
+    backend = PostgresStorageBackend(database, str(tmp_path))
+    await backend.initialize()
+    try:
+        old = await backend.get_outbound_a2a_call("t", "call")
+        assert old and old.task_id is None and old.session_id == "s"
+        assert old.result_json == {"result": "old"}
+        assert await backend.delete_session("s", {})
+        assert await backend.get_outbound_a2a_call("t", "call") is None
+    finally:
+        await backend.close()

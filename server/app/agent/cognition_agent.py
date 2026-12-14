@@ -60,6 +60,7 @@ class CognitionContext:
             ``{"tenant": "acme", "project": "ios", "end_user": "user_123"}``).
             Cognition does not hardcode a vocabulary — builders own scope keys.
         session_id: Cognition session identifier, when available.
+        task_id: Durable task owner, required for outbound A2A across run attempts.
         thread_id: LangGraph checkpoint thread id, when available.
         agent_name: Agent definition bound to the session, when available.
         metadata: Builder-provided session metadata. This is not a secret channel.
@@ -637,7 +638,6 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
             from server.app.agent.outbound_a2a import create_a2a_peer_send_tool
 
             agent_tools.append(create_a2a_peer_send_tool())
-
     else:
         agent_tools = [tool for tool in agent_tools if getattr(tool, "name", None) != "a2a_peer_send"]
 
