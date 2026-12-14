@@ -621,6 +621,17 @@ async def mount_a2a_routes(
     )
     cards_last_modified = format_datetime(datetime.now(UTC), usegmt=True)
 
+    def effective_agent(agent: Any, scope: dict[str, str] | None) -> Any:
+        if agent.a2a.outbound_peer is None or agent.permits_outbound_peer(
+            scope or {},
+            enabled=getattr(settings, "outbound_a2a_enabled", False),
+            blocked=getattr(settings, "blocked_tools", None),
+        ):
+            return agent
+        return agent.model_copy(update={
+            "a2a": agent.a2a.model_copy(update={"outbound_peer": None})
+        })
+
     def get_handler(agent: Any, card: Any) -> _ScopedRequestHandler:
         agent_name = str(agent.name)
         input_modes = tuple(card.default_input_modes)
@@ -736,6 +747,7 @@ async def mount_a2a_routes(
                 status_code=404,
             )
 
+        agent = effective_agent(agent, scope)
         card = build_agent_card_for_agent(
             agent,
             _request_base_url(request),
@@ -762,6 +774,7 @@ async def mount_a2a_routes(
                 status_code=404,
             )
 
+        agent = effective_agent(agent, scope)
         card = build_agent_card_for_agent(
             agent,
             _request_base_url(request),
@@ -833,6 +846,7 @@ async def mount_a2a_routes(
         }
         operation_label = operation if operation in known_operations else "unknown"
 
+        agent = effective_agent(agent, scope)
         card = build_agent_card_for_agent(
             agent,
             _request_base_url(request),

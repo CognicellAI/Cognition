@@ -13,6 +13,7 @@ P3 Multi-Agent Registry:
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
@@ -155,6 +156,11 @@ class OutboundPeerConfig(BaseModel):
 
     enabled: bool = Field(default=False)
     allowed_api_clients: list[str] | None = Field(default=None)
+
+    def allows(self, scope: Mapping[str, str]) -> bool:
+        """Check the verified caller against the Agent's grant."""
+        clients = self.allowed_api_clients
+        return self.enabled and (clients is None or scope.get("api_client_id") in clients)
 
     @field_validator("allowed_api_clients")
     @classmethod
@@ -542,6 +548,21 @@ class AgentDefinition(BaseModel):
         description=("Legacy compatibility flag; Cognition does not create native Agents"),
     )
     a2a: A2AConfig = Field(default_factory=A2AConfig)
+
+    def permits_outbound_peer(
+        self, scope: Mapping[str, str], *, enabled: bool, blocked: list[str] | None
+    ) -> bool:
+        """Intersect deployment, Agent, tool and caller permissions."""
+        peer = self.a2a.outbound_peer
+        return (
+            enabled
+            and self.a2a.exposed
+            and peer is not None
+            and peer.allows(scope)
+            and "a2a_peer_send" not in (blocked or [])
+            and "a2a_peer_send" not in self.config.blocked_tools
+            and "a2a_peer_send" not in self.config.excluded_tools
+        )
 
     @model_serializer(mode="wrap")
     def serialize_without_unset_publication(self, handler: Any) -> dict[str, Any]:
