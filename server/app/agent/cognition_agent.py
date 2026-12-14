@@ -76,6 +76,7 @@ class CognitionContext:
     # Process-local invocation state. This field is supplied for every run and
     # is intentionally absent from durable checkpoints and manifests.
     sandbox_backend: Any | None = field(default=None, repr=False)
+    task_id: str | None = None
     outbound_a2a_target: Any | None = field(default=None, repr=False)
     outbound_a2a_transport: Any | None = field(default=None, repr=False)
     outbound_a2a_store: Any | None = field(default=None, repr=False)
@@ -92,6 +93,7 @@ class CognitionContext:
         metadata: dict[str, str] | None = None,
         request_deadline: int | None = None,
         sandbox_backend: Any | None = None,
+        task_id: str | None = None,
         outbound_a2a_target: Any | None = None,
         outbound_a2a_transport: Any | None = None,
         outbound_a2a_store: Any | None = None,
@@ -105,6 +107,7 @@ class CognitionContext:
             metadata=dict(metadata or {}),
             request_deadline=request_deadline,
             sandbox_backend=sandbox_backend,
+            task_id=task_id,
             outbound_a2a_target=outbound_a2a_target,
             outbound_a2a_transport=outbound_a2a_transport,
             outbound_a2a_store=outbound_a2a_store,
@@ -625,11 +628,18 @@ async def create_cognition_agent(params: CognitionAgentParams) -> CognitionAgent
 
     agent_tools = list(params.tools) if params.tools else []
 
-    if params.enable_outbound_a2a or settings.outbound_a2a_enabled:
+    if (
+        params.enable_outbound_a2a and settings.outbound_a2a_enabled
+        and "a2a_peer_send" not in blocked_tools
+        and "a2a_peer_send" not in excluded_tools
+    ):
         if not any(getattr(tool, "name", None) == "a2a_peer_send" for tool in agent_tools):
             from server.app.agent.outbound_a2a import create_a2a_peer_send_tool
 
             agent_tools.append(create_a2a_peer_send_tool())
+
+    else:
+        agent_tools = [tool for tool in agent_tools if getattr(tool, "name", None) != "a2a_peer_send"]
 
     if params.mcp_configs:
         from server.app.agent.mcp_client import (

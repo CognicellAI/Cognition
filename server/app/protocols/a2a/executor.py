@@ -248,6 +248,10 @@ class CognitionA2AExecutor(AgentExecutor):
             else:
                 if existing.context_id != context.context_id:
                     raise RuntimeTaskNotFoundError(context.task_id)
+                if existing.metadata.get("outbound_a2a_target") is not None:
+                    peer = self._a2a_config.outbound_peer
+                    if peer is None or not peer.allows(scope):
+                        raise InvalidParamsError(message="Outbound peer access is no longer allowed")
                 if outbound_target is not None and outbound_target != existing.metadata.get(
                     "outbound_a2a_target"
                 ):

@@ -319,6 +319,30 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
             ext_uris = [e["uri"] for e in card_resp.json()["capabilities"]["extensions"]]
             assert OUTBOUND_PEER_EXTENSION_URI in ext_uris
 
+            # The deployment can disable a configured peer, including discovery.
+            settings.outbound_a2a_enabled = False
+            disabled_card = await client.get("/a2a/assistant/.well-known/agent-card.json")
+            assert OUTBOUND_PEER_EXTENSION_URI not in disabled_card.text
+            denied = await client.post(
+                "/a2a/assistant",
+                headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
+                json={
+                    "jsonrpc": "2.0", "id": "off", "method": "SendMessage",
+                    "params": {"message": {
+                        "messageId": "disabled", "role": "ROLE_USER",
+                        "metadata": {OUTBOUND_PEER_EXTENSION_URI: {"url": "https://peer.example/a2a"}},
+                        "parts": [{"text": "disabled"}],
+                    }},
+                },
+            )
+            assert denied.json()["error"]["code"] == -32602
+            assert not peer.send_calls
+            settings.outbound_a2a_enabled = True
+            settings.blocked_tools = ["a2a_peer_send"]
+            blocked_card = await client.get("/a2a/assistant/.well-known/agent-card.json")
+            assert OUTBOUND_PEER_EXTENSION_URI not in blocked_card.text
+            settings.blocked_tools = []
+
             # 0b. Unauthorized API client is rejected (-32602).
             unauth = await client.post(
                 "/a2a/assistant",
@@ -370,6 +394,26 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
             assert len(peer.send_calls) == 1
             assert len(peer.get_calls) == 0
             assert not any("partner-a.example" in txt for txt in seen_prompt_texts)
+
+            # A context ID alone does not authorize continuation. Revocation also
+            # applies when the sender omits the optional extension.
+            for revoked in (False, True):
+                settings.outbound_a2a_enabled = not revoked
+                reply = await client.post(
+                    "/a2a/assistant",
+                    json={
+                        "jsonrpc": "2.0", "id": "new", "method": "SendMessage",
+                        "params": {"message": {
+                            "messageId": f"other-{revoked}",
+                            "contextId": task1["contextId"],
+                            **({"taskId": task1["id"]} if revoked else {}),
+                            "role": "ROLE_USER", "parts": [{"text": "Another task"}],
+                        }},
+                    },
+                )
+                assert "error" in reply.json()
+                assert len(peer.send_calls) == 1 and not peer.get_calls
+            settings.outbound_a2a_enabled = True
 
             # 2. Remote peer approves.
             peer.approved = True

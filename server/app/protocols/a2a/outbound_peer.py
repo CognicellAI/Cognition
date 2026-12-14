@@ -62,10 +62,8 @@ def extract_outbound_peer_extension(
     if peer_cfg is None or not peer_cfg.enabled:
         raise OutboundPeerValidationError("Outbound peer extension is not enabled for this agent")
 
-    if peer_cfg.allowed_api_clients is not None:
-        caller_client = effective_scope.get("api_client_id")
-        if not caller_client or caller_client not in peer_cfg.allowed_api_clients:
-            raise OutboundPeerValidationError("Caller is not authorized to select an outbound peer")
+    if not peer_cfg.allows(effective_scope):
+        raise OutboundPeerValidationError("Caller is not authorized to select an outbound peer")
 
     if not isinstance(raw, Mapping):
         raise OutboundPeerValidationError("Outbound peer extension payload must be an object")

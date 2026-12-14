@@ -423,7 +423,7 @@ class Settings(BaseSettings):
         alias="COGNITION_OUTBOUND_A2A_WORKLOAD_TOKEN_FILE",
         description="Path to the mounted workload bearer token file used when calling the outbound A2A gateway.",
     )
-    outbound_a2a_workload_token: str | None = Field(
+    outbound_a2a_workload_token: SecretStr | None = Field(
         default=None,
         alias="COGNITION_OUTBOUND_A2A_WORKLOAD_TOKEN",
         description="Inline workload bearer token used when calling the outbound A2A gateway.",

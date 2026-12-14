@@ -631,81 +631,17 @@ class DeepAgentStreamingService:
                 manifest_digest = pinned_run.manifest_digest
                 pinned_manifest = pinned_run.runtime_manifest
 
-            outbound_target_obj = None
-            raw_outbound_target: Any = None
+            pinned_task = None
             if pinned_run is not None and pinned_run.task_id is not None:
-                pinned_task = await self.storage_backend.get_task(
-                    pinned_run.task_id,
-                    effective_scope or {},
-                )
-                if pinned_task is not None:
-                    raw_outbound_target = pinned_task.metadata.get("outbound_a2a_target")
-            if raw_outbound_target is None and session is not None:
-                raw_json = session.metadata.get("outbound_a2a_target_json")
-                if isinstance(raw_json, str) and raw_json:
-                    raw_outbound_target = json.loads(raw_json)
-            if isinstance(raw_outbound_target, Mapping) and raw_outbound_target.get("url"):
-                from server.app.agent.outbound_a2a import OutboundA2aTarget
-
-                outbound_target_obj = OutboundA2aTarget(
-                    url=str(raw_outbound_target["url"]),
-                    did=(
-                        str(raw_outbound_target["did"])
-                        if raw_outbound_target.get("did")
-                        else None
-                    ),
-                    idempotent_message_id=bool(
-                        raw_outbound_target.get(
-                            "idempotent_message_id",
-                            self.settings.outbound_a2a_peer_idempotent_message_id,
-                        )
-                    ),
-                )
-
-            resolved_outbound_transport = self._outbound_a2a_transport
-            if resolved_outbound_transport is None and (
-                outbound_target_obj is not None or self.settings.outbound_a2a_enabled
-            ):
-                from server.app.agent.outbound_a2a import (
-                    AgentgatewayOutboundA2aTransport,
-                    HttpA2aTransport,
-                )
-
-                if self.settings.outbound_a2a_gateway_url:
-                    token_file = (
-                        self.settings.outbound_a2a_workload_token_file
-                        or self.settings.mcp_workload_identity_token_file
-                    )
-                    raw_inline_token = (
-                        self.settings.outbound_a2a_workload_token
-                        or self.settings.mcp_workload_identity_token
-                    )
-
-                    async def _workload_token_provider() -> str | None:
-                        if token_file is not None:
-                            try:
-                                value = token_file.read_text(encoding="utf-8").strip()
-                                if value:
-                                    return value
-                            except OSError:
-                                pass
-                        if raw_inline_token is not None:
-                            raw_val = (
-                                raw_inline_token.get_secret_value()
-                                if hasattr(raw_inline_token, "get_secret_value")
-                                else str(raw_inline_token)
-                            )
-                            stripped = raw_val.strip()
-                            if stripped:
-                                return stripped
-                        return None
-
-                    resolved_outbound_transport = AgentgatewayOutboundA2aTransport(
-                        str(self.settings.outbound_a2a_gateway_url),
-                        bearer_token_provider=_workload_token_provider,
-                    )
-                else:
-                    resolved_outbound_transport = HttpA2aTransport()
+                pinned_task = await self.storage_backend.get_task(pinned_run.task_id, effective_scope)
+                if (
+                    session is None or pinned_task is None
+                    or pinned_run.session_id != session.id or pinned_task.session_id != session.id
+                    or pinned_run.thread_id != thread_id
+                    or pinned_task.agent_name != session.agent_name
+                    or pinned_task.effective_scope != (effective_scope or {})
+                ):
+                    raise RuntimeError("Pinned task owner unavailable at exact session scope")
 
             a2ui_context = _a2ui_context_from_metadata(
                 pinned_run.metadata if run_id is not None and pinned_run is not None else {}
@@ -718,6 +654,59 @@ class DeepAgentStreamingService:
                     scope=effective_scope,
                     runtime_manifest=pinned_manifest,
                 )
+
+            outbound_target_obj = None
+            resolved_outbound_transport = None
+            bound = pinned_task.metadata.get("outbound_a2a_target") if pinned_task else None
+            if bound is not None:
+                from server.app.agent.outbound_a2a import (
+                    AgentgatewayOutboundA2aTransport,
+                    HttpA2aTransport,
+                    OutboundA2aTarget,
+                )
+
+                if not isinstance(bound, Mapping) or not bound.get("url") or session is None:
+                    raise ValueError("Invalid outbound task binding")
+                current_store = self._get_config_store()
+                if current_store is None:
+                    raise PermissionError("Current Agent policy unavailable")
+                current = await current_store.get_agent_definition(
+                    session.agent_name, effective_scope
+                )
+                for definition in (agent_cfg.agent_def, current):
+                    if definition is None or not definition.permits_outbound_peer(
+                        effective_scope or {},
+                        enabled=self.settings.outbound_a2a_enabled,
+                        blocked=self.settings.blocked_tools,
+                    ):
+                        raise PermissionError("Outbound peer access denied")
+                outbound_target_obj = OutboundA2aTarget(
+                    url=str(bound["url"]),
+                    did=str(bound["did"]) if bound.get("did") else None,
+                    idempotent_message_id=self.settings.outbound_a2a_peer_idempotent_message_id,
+                )
+                resolved_outbound_transport = self._outbound_a2a_transport
+                if resolved_outbound_transport is None:
+                    if self.settings.outbound_a2a_gateway_url:
+                        async def _workload_token_provider() -> str | None:
+                            token_file = self.settings.outbound_a2a_workload_token_file
+                            secret = self.settings.outbound_a2a_workload_token
+                            if token_file is not None:
+                                value = await asyncio.to_thread(token_file.read_text, encoding="utf-8")
+                            elif secret is not None:
+                                value = secret.get_secret_value()
+                            else:
+                                return None
+                            if not value.strip():
+                                raise ValueError("Empty outbound A2A credential")
+                            return value.strip()
+
+                        resolved_outbound_transport = AgentgatewayOutboundA2aTransport(
+                            str(self.settings.outbound_a2a_gateway_url),
+                            bearer_token_provider=_workload_token_provider,
+                        )
+                    else:
+                        resolved_outbound_transport = HttpA2aTransport()
 
             with operation("cognition.runtime.model"):
                 resolved_model = await self._resolve_model(
@@ -761,6 +750,7 @@ class DeepAgentStreamingService:
                 agent_name=session.agent_name if session else None,
                 metadata=session.metadata if session else None,
                 request_deadline=request_deadline,
+                task_id=pinned_task.id if pinned_task else None,
                 outbound_a2a_target=outbound_target_obj,
                 outbound_a2a_transport=resolved_outbound_transport,
                 outbound_a2a_store=self.storage_backend,
@@ -835,9 +825,7 @@ class DeepAgentStreamingService:
                 mcp_readiness_repository=self._mcp_readiness_repository,
                 scope=effective_scope,
                 config_store=self._get_config_store(),
-                enable_outbound_a2a=bool(
-                    self.settings.outbound_a2a_enabled or outbound_target_obj is not None
-                ),
+                enable_outbound_a2a=outbound_target_obj is not None,
                 publication_agent_name=session.agent_name if session else None,
                 publication_agent_source=(
                     str(pinned_manifest["agent"]["source"])

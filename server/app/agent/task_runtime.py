@@ -246,6 +246,18 @@ class AgentTaskRuntime:
                     raise RuntimeTaskNotFoundError(context_id) from exc
             else:
                 self._assert_context_owner(session, command.agent_name, scope)
+                paused, _ = await self._store.list_tasks(
+                    command.agent_name,
+                    scope,
+                    context_id=context_id,
+                    statuses={TaskStatus.INPUT_REQUIRED, TaskStatus.AUTH_REQUIRED},
+                    limit=1,
+                )
+                if paused:
+                    raise RuntimeTaskConflictError(
+                        "Continue or cancel the paused task before starting another in this context",
+                        task_id=paused[0].id,
+                    )
 
             active = await self._store.get_active_run(session.id, scope)
             if active is not None:
