@@ -9,11 +9,12 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.18.0] — 2026-12-11
+## [0.18.0] — 2026-12-14
 
 ### Added
 
-- Agents can call a peer bound to the current A2A task when the operator enables `COGNITION_OUTBOUND_A2A_ENABLED`. Cognition records call progress and can pause for peer authorization and resume the task. Outbound invocation is disabled by default.
+- Agents can [delegate work to a peer](docs/guides/a2a.md#delegate-a-task-to-a-peer) when the operator enables `COGNITION_OUTBOUND_A2A_ENABLED` and the Agent, caller and tool permissions allow it. Outbound invocation is disabled by default.
+- Cognition distinguishes peer approval, requests for input, ongoing work and uncertain delivery. A continuation uses the original task and peer. Replaying the same operation recovers its result. Changed requests are rejected. Task and session cleanup remove owned peer records.
 - A deployment can install middleware to discover a bound peer’s authenticated extended Agent Card. Existing send-only transports remain compatible. See the [outbound peer discovery guide](docs/guides/a2a.md#authenticated-outbound-peer-discovery).
 
 ### Fixed
@@ -25,7 +26,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrade notes
 
-- Before starting 0.18.0 against an existing PostgreSQL database, run `cognition db upgrade` with the target version. Alembic revision 012 adds durable outbound call state and is required even when outbound A2A is disabled. See the [deployment guide](docs/guides/deployment.md).
+- Before starting 0.18.0 against an existing PostgreSQL database, run `cognition db upgrade` with the target version. Revision 013 is required even when outbound A2A is disabled. Standalone SQLite upgrades on initialization. Reconcile pending revision 012 calls before upgrading because their task owners cannot be inferred. See the [deployment guide](docs/guides/deployment.md).
+- Embedded peer calls require stable task and session IDs. Gateway users must configure A2A credentials explicitly. A caller-supplied flag cannot authorize a resend.
 
 ## [0.17.3] — 2026-11-30
 
