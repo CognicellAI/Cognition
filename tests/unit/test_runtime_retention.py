@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 
+from server.app.agent.outbound_a2a import OutboundA2aTarget, new_peer_call
 from server.app.agent.retention import RuntimeRetention
 from server.app.models import RunStatus, SessionConfig, TaskStatus
 from server.app.storage.artifact_store import MemoryArtifactStore
@@ -60,11 +61,55 @@ async def context(store, identity="a", scope=None):
     return session
 
 
+def peer_call(session, task_id, text="Hello", url="https://peer.example/a2a"):
+    return new_peer_call(
+        thread_id=session.thread_id, session_id=session.id, scope=session.scopes,
+        task_id=task_id, tool_call_id="same-call", parts=[{"text": text}],
+        target=OutboundA2aTarget(url=url),
+    )
+
+
+@pytest.mark.asyncio
+async def test_peer_replay_and_scoped_terminal_task_deletion(backend):
+    from dataclasses import replace
+
+    owner = await context(backend)
+    for task, status in [("first", TaskStatus.COMPLETED), ("next", TaskStatus.INPUT_REQUIRED)]:
+        await backend.create_task(task, owner.id, owner.id, "worker", owner.scopes, status=status)
+    initial = peer_call(owner, "first")
+    call, claimed = await backend.claim_outbound_a2a_call(initial)
+    assert claimed
+    saved = await backend.update_outbound_a2a_call(replace(
+        call, status="completed", result_json={"status": "completed", "result": "private"}
+    ))
+    with pytest.raises(ValueError, match="Stale"):
+        await backend.update_outbound_a2a_call(call)
+    assert await backend.claim_outbound_a2a_call(initial) == (saved, False)
+    for conflict in (peer_call(owner, "first", text="Different"),
+                     peer_call(owner, "first", url="https://other.example/a2a")):
+        with pytest.raises(ValueError, match="conflicts"):
+            await backend.claim_outbound_a2a_call(conflict)
+    second, claimed = await backend.claim_outbound_a2a_call(peer_call(owner, "next"))
+    assert claimed and second.message_id != saved.message_id
+    assert await backend.get_outbound_a2a_call(owner.thread_id, "same-call") is None
+    assert not await backend.delete_task_data("first", {"project": "other"})
+    assert not await backend.delete_task_data("next", owner.scopes)
+    assert await backend.get_outbound_a2a_call(owner.thread_id, "same-call", task_id="first") == saved
+    assert await backend.delete_task_data("first", owner.scopes)
+    assert await backend.get_outbound_a2a_call(owner.thread_id, "same-call") == second
+    assert not await backend.delete_session(owner.id, {"project": "other"})
+    assert await backend.get_outbound_a2a_call(owner.thread_id, "same-call") == second
+    assert await backend.delete_session(owner.id, owner.scopes)
+    assert await backend.get_outbound_a2a_call(owner.thread_id, "same-call") is None
+
+
 @pytest.mark.asyncio
 async def test_dry_run_and_complete_context_cleanup(backend):
     owner = await context(backend)
     sibling = await context(backend, "b")
     await backend.create_task("task", "a", "a", "worker", owner.scopes, status=TaskStatus.COMPLETED)
+    await backend.claim_outbound_a2a_call(peer_call(owner, "task"))
+    await backend.claim_outbound_a2a_call(peer_call(sibling, "other"))
     await backend.create_run("run", "a", owner.thread_id, status=RunStatus.DONE,
                              effective_scope=owner.scopes, task_id="task")
     await backend.create_message("msg", "a", "user", "private", effective_scope=owner.scopes)
@@ -84,6 +129,8 @@ async def test_dry_run_and_complete_context_cleanup(backend):
     assert result.purged == 1 and result.failed == 0
     assert await backend.get_session("a", owner.scopes) is None
     assert await backend.get_session("b", sibling.scopes) is not None
+    assert await backend.get_outbound_a2a_call(owner.thread_id, "same-call") is None
+    assert await backend.get_outbound_a2a_call(sibling.thread_id, "same-call") is not None
     assert await saver.aget_tuple(config) is None
     assert await artifacts.get_artifact("file", owner.scopes) is None
     if isinstance(backend, SqliteStorageBackend):
@@ -113,11 +160,13 @@ async def test_failed_artifact_cleanup_preserves_retry_identity_and_denies_new_w
     await artifacts.upsert_artifact(ArtifactDefinition(
         id="file", name="file", run_id="run", scope=session.scopes
     ))
+    await backend.claim_outbound_a2a_call(peer_call(session, "retry"))
     delete = artifacts.delete_artifact_version
     monkeypatch.setattr(artifacts, "delete_artifact_version", AsyncMock(side_effect=RuntimeError("storage down")))
     service = RuntimeRetention(backend, artifacts)
     result = await service.sweep(cutoff(), apply=True)
     assert result.failed == 1 and result.purged == 0
+    assert await backend.get_outbound_a2a_call(session.thread_id, "same-call") is not None
     assert (await backend.get_session(session.id, session.scopes)).status == "expired"
     assert await backend.list_runs(session.id, session.scopes)
     with pytest.raises(ValueError, match="unavailable"):
@@ -141,6 +190,7 @@ async def test_failed_artifact_cleanup_preserves_retry_identity_and_denies_new_w
     monkeypatch.setattr(artifacts, "delete_artifact_version", delete)
     result = await service.sweep(cutoff(), apply=True)
     assert result.purged == 1 and result.failed == 0
+    assert await backend.get_outbound_a2a_call(session.thread_id, "same-call") is None
 
 
 @pytest.mark.asyncio

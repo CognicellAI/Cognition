@@ -416,7 +416,7 @@ class Settings(BaseSettings):
     outbound_a2a_peer_idempotent_message_id: bool = Field(
         default=False,
         alias="COGNITION_OUTBOUND_A2A_PEER_IDEMPOTENT_MESSAGE_ID",
-        description="Default flag indicating whether outbound A2A peers guarantee messageId deduplication.",
+        description="Allow explicit retries only when all reachable peers guarantee messageId deduplication.",
     )
     outbound_a2a_workload_token_file: Path | None = Field(
         default=None,

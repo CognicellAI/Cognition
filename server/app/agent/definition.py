@@ -556,7 +556,7 @@ class AgentDefinition(BaseModel):
         peer = self.a2a.outbound_peer
         return (
             enabled
-            and self.a2a.exposed
+            and self.a2a.exposed and not self.hidden and self.mode != "subagent"
             and peer is not None
             and peer.allows(scope)
             and "a2a_peer_send" not in (blocked or [])

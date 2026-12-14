@@ -633,7 +633,7 @@ class DeepAgentStreamingService:
 
             pinned_task = None
             if pinned_run is not None and pinned_run.task_id is not None:
-                pinned_task = await self.storage_backend.get_task(pinned_run.task_id, effective_scope)
+                pinned_task = await self.storage_backend.get_task(pinned_run.task_id, effective_scope or {})
                 if (
                     session is None or pinned_task is None
                     or pinned_run.session_id != session.id or pinned_task.session_id != session.id
@@ -862,27 +862,46 @@ class DeepAgentStreamingService:
             if manager:
                 manager.register_runtime(session_id, runtime)
 
-            # Build message input (or resume a pending auth_required LangGraph interrupt)
             if a2ui_context is not None:
                 content = f"{content}\n\n{build_generation_prompt(a2ui_context)}"
-            messages = self._build_messages(content, None)
-            run_input: dict[str, Any] | Any = {"messages": messages}
-            if hasattr(agent.agent, "aget_state"):
-                try:
-                    snapshot = await agent.agent.aget_state(
-                        {"configurable": {"thread_id": thread_id}}
-                    )
-                    pending_interrupts = getattr(snapshot, "interrupts", ()) or ()
-                    if any(
-                        isinstance(getattr(intr, "value", None), Mapping)
-                        and getattr(intr, "value", {}).get("kind") == "auth_required"
-                        for intr in pending_interrupts
-                    ):
-                        from langgraph.types import Command
+            run_input: Any = {"messages": self._build_messages(content, None)}
+            # One conversation shares checkpoint storage. Only the original task
+            # may consume its peer interrupt. A failed read must never start a turn.
+            from server.app.agent.outbound_a2a import PEER_INTERRUPTS
 
-                        run_input = Command(resume={"resumed": True, "input": content})
-                except Exception:
-                    pass
+            continuing = bool(pinned_run and pinned_run.metadata.get("continuation_digest"))
+            pending = []
+            if hasattr(agent.agent, "aget_state"):
+                snapshot = await agent.agent.aget_state({"configurable": {"thread_id": thread_id}})
+                pending = [
+                    intr.value for intr in (getattr(snapshot, "interrupts", ()) or ())
+                    if isinstance(getattr(intr, "value", None), Mapping)
+                    and intr.value.get("kind") in PEER_INTERRUPTS
+                ]
+            if pending and not continuing and pinned_task is not None:
+                # A canceled task can leave an old interrupt in the conversation.
+                # Only supply fresh messages once the old owner is provably terminal.
+                from server.app.models import TaskStatus
+
+                previous_id = pending[0].get("task_id")
+                if previous_id and all(p.get("task_id") == previous_id for p in pending):
+                    previous = await self.storage_backend.get_task(previous_id, effective_scope or {})
+                    if (
+                        previous and previous.session_id == pinned_task.session_id
+                        and TaskStatus.is_terminal(previous.status)
+                    ):
+                        pending = []
+            if pending:
+                if (
+                    not continuing or pinned_task is None or outbound_target_obj is None
+                    or len(pending) != 1 or pending[0].get("task_id") != pinned_task.id
+                ):
+                    raise RuntimeError("Peer checkpoint does not match the continuing task")
+                from langgraph.types import Command
+
+                run_input = Command(resume={"resumed": True, "input": content})
+            elif continuing and outbound_target_obj is not None:
+                raise RuntimeError("Missing peer continuation checkpoint")
 
             acc = StreamAccumulator()
             usage_aggregator = ProviderUsageAggregator(

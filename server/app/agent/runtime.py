@@ -44,6 +44,7 @@ from server.app.agent.cognition_agent import (
     create_cognition_agent,
 )
 from server.app.agent.definition import AgentDefinition
+from server.app.agent.outbound_a2a import PEER_INTERRUPTS
 from server.app.observability import (
     HITL_DECISION_COUNT,
     add_span_event,
@@ -490,10 +491,10 @@ def _extract_interrupt_requests_from_update(update: Any) -> list[dict[str, Any]]
         value = getattr(interrupt, "value", interrupt)
         if not isinstance(value, Mapping):
             continue
-        if value.get("kind") == "auth_required":
+        if value.get("kind") in PEER_INTERRUPTS:
             requests.append(
                 {
-                    "kind": "auth_required",
+                    "kind": value["kind"],
                     "id": getattr(interrupt, "id", None),
                     "name": "a2a_peer_send",
                     "args": dict(value),
@@ -1160,11 +1161,7 @@ class DeepAgentRuntime:
                         tool_call_id_str = (
                             str(tool_call_id_raw) if tool_call_id_raw is not None else ""
                         )
-                        interrupt_kind = (
-                            "auth_required"
-                            if any(r.get("kind") == "auth_required" for r in interrupt_requests)
-                            else "input_required"
-                        )
+                        interrupt_kind = str(first_request.get("kind", "input_required"))
                         pending_interrupt = InterruptEvent(
                             tool_call_id=tool_call_id_str,
                             tool_name=str(action_name) if action_name is not None else "unknown",
@@ -1326,6 +1323,16 @@ class DeepAgentRuntime:
             yield DoneEvent()
 
         except GraphInterrupt as interrupt_exc:
+            peer_requests = _extract_interrupt_requests_from_update({
+                "__interrupt__": getattr(interrupt_exc, "interrupts", ()),
+            })
+            if peer_requests and peer_requests[0].get("kind") in PEER_INTERRUPTS:
+                first = peer_requests[0]
+                yield InterruptEvent(
+                    tool_call_id=str(first["id"]), tool_name=first["name"],
+                    args=first["args"], action_requests=peer_requests, kind=first["kind"],
+                )
+                return
             interrupt_requests = _extract_interrupt_requests(interrupt_exc)
             if interrupt_requests:
                 first_request = interrupt_requests[0]
