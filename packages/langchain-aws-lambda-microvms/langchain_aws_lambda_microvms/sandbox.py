@@ -883,6 +883,18 @@ class LambdaMicroVmSandbox(BaseSandbox):
                     self._state,
                 )
         except Exception as exc:
+            response = getattr(exc, "response", None)
+            error = response.get("Error") if isinstance(response, Mapping) else None
+            if (
+                isinstance(error, Mapping)
+                and error.get("Code") == "ResourceNotFoundException"
+                and error.get("Message") == f"MicroVM not found: {self._microvm_id}"
+            ):
+                self._state = TERMINATED_STATE
+                self._teardown_status = "complete"
+                self._record_lifecycle_phase("teardown_complete")
+                logger.info("AWS confirmed MicroVM absent on teardown microvm_id=%s", self._microvm_id)
+                return
             self._teardown_status = "failed"
             self._teardown_error_code = self._exception_code(exc)
             self._teardown_error_message = str(exc)
