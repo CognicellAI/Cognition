@@ -81,6 +81,7 @@ async def test_middleware_execution_integration():
 
     params = CognitionAgentParams(project_path=".", model=MockLLM())
     agent = await create_cognition_agent(params)
+    assert agent is not None
 
     mw = CognitionObservabilityMiddleware()
     mock_handler = MagicMock(return_value=asyncio.Future())
@@ -96,10 +97,24 @@ async def test_middleware_execution_integration():
     smw = CognitionStreamingMiddleware()
     mock_runtime = MagicMock()
 
-    try:
+    with patch("server.app.agent.middleware.adispatch_custom_event") as dispatch:
         await smw.abefore_model({}, mock_runtime)
-    except Exception:
-        pass
+        dispatch.assert_awaited_once_with("status", {"status": "thinking"})
+        dispatch.reset_mock()
+        await smw.aafter_model({}, mock_runtime)
+        dispatch.assert_awaited_once_with("status", {"status": "idle"})
+
+
+@pytest.mark.asyncio
+async def test_streaming_status_dispatch_failure_does_not_interrupt_model():
+    from server.app.agent.middleware import CognitionStreamingMiddleware
+
+    middleware = CognitionStreamingMiddleware()
+    with patch("server.app.agent.middleware.adispatch_custom_event") as dispatch:
+        dispatch.side_effect = RuntimeError("status sink unavailable")
+        assert await middleware.abefore_model({}, MagicMock()) is None
+        assert await middleware.aafter_model({}, MagicMock()) is None
+        assert dispatch.await_count == 2
 
 
 @pytest.mark.asyncio

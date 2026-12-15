@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from server.app.models import SessionStatus
+from server.app.models import SessionConfig, SessionStatus
 from server.app.session_manager import (
     SessionManager,
     build_session_workspace_path,
@@ -108,25 +108,21 @@ class TestSessionManagerBasics:
 
         assert len(sessions) == 2
 
-    @pytest.mark.skip(
-        reason="Storage backend workspace filtering remains global; session isolation is covered by dedicated workspace path tests"
-    )
+    @pytest.mark.asyncio
     async def test_list_sessions_filtered_by_workspace(self, session_manager, temp_storage):
-        """Test filtering sessions by workspace."""
-        first = await session_manager.create_session(
-            agent_name="default", workspace_path="/ws1", title="Session 1"
-        )
-        await session_manager.create_session(
-            agent_name="default", workspace_path="/ws2", title="Session 2"
-        )
+        """Filter persisted workspace paths, independently of sandbox allocation."""
+        for name in ("first", "second"):
+            await temp_storage.create_session(
+                session_id=name,
+                thread_id=f"thread-{name}",
+                config=SessionConfig(),
+                agent_name="default",
+                workspace_path=f"/workspace/{name}",
+            )
 
-        stored_first = await temp_storage.get_session(first.id)
-        assert stored_first is not None
-
-        sessions = await session_manager.list_sessions(workspace_path=stored_first.workspace_path)
-
-        assert len(sessions) == 1
-        assert sessions[0].workspace_path == first.workspace_path
+        sessions = await session_manager.list_sessions(workspace_path="/workspace/first")
+        assert [session.id for session in sessions] == ["first"]
+        assert await session_manager.list_sessions(workspace_path="/workspace/missing") == []
 
     @pytest.mark.asyncio
     async def test_delete_session(self, session_manager):

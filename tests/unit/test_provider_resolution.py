@@ -146,6 +146,7 @@ class TestSelectModelTarget:
         mock_reg = MagicMock()
         mock_reg.list_providers = AsyncMock(
             return_value=[
+                _MockProviderConfig(id="disabled", enabled=False, priority=0),
                 _MockProviderConfig(id="high", model="gpt-4o", priority=10),
                 _MockProviderConfig(id="low", model="gemini-3-flash-preview", priority=1),
                 _MockProviderConfig(id="medium", model="llama-3.3-70b", priority=5),
@@ -159,11 +160,25 @@ class TestSelectModelTarget:
         assert target.model_id == "gemini-3-flash-preview"
 
     @pytest.mark.asyncio
-    async def test_missing_provider_configuration_raises(self) -> None:
+    async def test_disabled_provider_cannot_be_selected_by_id(self) -> None:
+        from server.app.exceptions import LLMProviderConfigError
+
+        store = MagicMock()
+        store.get_provider = AsyncMock(return_value=_MockProviderConfig(enabled=False))
+        resolver = _make_resolver(store=store)
+        with pytest.raises(LLMProviderConfigError, match="disabled"):
+            await resolver.select_model_target_for_session(
+                session=_make_session(provider_id="prov-1"), scope=None
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("disabled", [False, True], ids=["empty", "all-disabled"])
+    async def test_missing_provider_configuration_raises(self, disabled: bool) -> None:
         from server.app.exceptions import LLMProviderConfigError
 
         mock_reg = MagicMock()
-        mock_reg.list_providers = AsyncMock(return_value=[])
+        providers = [_MockProviderConfig(enabled=False)] if disabled else []
+        mock_reg.list_providers = AsyncMock(return_value=providers)
         resolver = _make_resolver(store=mock_reg)
 
         with pytest.raises(LLMProviderConfigError, match="No provider configuration found"):

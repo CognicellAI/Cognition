@@ -1,124 +1,104 @@
-"""Business Scenario: Resilient Streaming During Network Issues.
-
-As a user, I want my AI conversation to continue seamlessly even if my
-network connection drops momentarily, without losing any responses.
-
-Business Value:
-- Uninterrupted conversations during network instability
-- No lost AI responses due to connection issues
-- Automatic recovery without user intervention
-"""
-
-from __future__ import annotations
+"""Distinguish durable event replay from an interrupted message submission."""
 
 import asyncio
+import json
 
 import pytest
 
+pytestmark = [pytest.mark.asyncio, pytest.mark.e2e]
 
-@pytest.mark.asyncio
-class TestResilientStreaming:
-    """Test conversations survive temporary network disruptions."""
 
-    async def test_sse_reconnection_metadata(self, api_client, session) -> None:
-        """Test SSE stream includes reconnection metadata."""
-        events = await api_client.stream_sse(
-            f"/sessions/{session}/messages",
-            {"content": "Test message for resilience"},
-            max_events=50,
-        )
+def _events(response):
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    lines = response.text.splitlines()
+    rows = [json.loads(line[6:]) for line in lines if line.startswith("data: ")]
+    ids = [int(line[4:]) for line in lines if line.startswith("id: ")]
+    assert ids == [row["sequence"] for row in rows]
+    assert ids == sorted(set(ids))
+    return rows
 
-        # Check for event IDs (optional but good to have)
-        has_ids = any(line.startswith("id:") for line in events)
-        if has_ids:
-            print("SSE includes event IDs for reconnection")
 
-        # Check for retry directive (optional)
-        has_retry = any(line.startswith("retry:") for line in events)
-        if has_retry:
-            print("SSE includes retry directive")
+async def test_replay_resumes_after_last_seen_event_without_resubmission(api_client, session):
+    reply = await api_client.send_message(session, "Reply briefly.")
+    assert reply.status_code == 200
+    path = f"/sessions/{session}"
+    run_id = (await api_client.get(path)).json()["latest_run_id"]
+    url = f"{path}/runs/{run_id}/events/stream"
+    events = _events(await api_client.get(url))
+    assert all(row["run_id"] == run_id and row["visibility"] == "builder" for row in events)
+    assert [row["event_type"] for row in events].count("message.user.accepted") == 1
+    assert len(events) >= 3
+    for index in (0, 1, -1):
+        cursor = events[index]["sequence"]
+        replay = await api_client.get(url, headers={"Last-Event-ID": str(cursor)})
+        assert _events(replay) == [row for row in events if row["sequence"] > cursor]
+    assert (await api_client.get(f"{path}/runs")).json()["total"] == 1
 
-        # Should have events
-        assert len(events) > 0, "No events in stream"
 
-    async def test_stream_with_early_interruption(self, api_client, session) -> None:
-        """Test stream handles early interruption gracefully."""
-
-        # Start a stream but limit events
-        events = await api_client.stream_sse(
-            f"/sessions/{session}/messages",
-            {"content": "Long message to stream"},
-            max_events=10,  # Limited to simulate interruption
-            timeout=3.0,
-        )
-
-        # Should get partial stream
-        assert len(events) >= 0, "Stream handling failed"
-
-    async def test_message_persistence_after_interruption(self, api_client, session) -> None:
-        """Test messages persist after stream interruption."""
-        # Stream with early cutoff
-        await api_client.stream_sse(
-            f"/sessions/{session}/messages",
-            {"content": "Message before interruption"},
-            max_events=5,
-            timeout=2.0,
-        )
-
-        # Brief wait for server processing
-        await asyncio.sleep(0.5)
-
-        # Messages should be persisted
-        messages = await api_client.get_messages(session)
-        # Note: May not persist if stream was cut too early
-        # This is informational
-        print(f"Messages after interruption: {len(messages)}")
-
-    async def test_session_usability_after_interruption(self, api_client, session) -> None:
-        """Test session remains usable after interruption."""
-        # Simulate interrupted stream
-        await api_client.stream_sse(
-            f"/sessions/{session}/messages",
-            {"content": "Interrupted stream"},
-            max_events=3,
-            timeout=1.5,
-        )
-
-        # Session should still work
-        response = await api_client.send_message(session, "Message after interruption")
-
-        assert response.status_code == 200, "Session not usable after interruption"
-
-    async def test_multiple_interruptions(self, api_client, session) -> None:
-        """Test multiple stream interruptions."""
-        for i in range(3):
-            events = await api_client.stream_sse(
-                f"/sessions/{session}/messages",
-                {"content": f"Stream attempt {i}"},
-                max_events=5,
-                timeout=2.0,
-            )
-            # Should not crash
-            assert isinstance(events, list)
-
-        # Final message should work
-        response = await api_client.send_message(session, "After multiple interruptions")
+async def _disconnect_after_acceptance(api_client, session):
+    async with api_client.client.stream(
+        "POST",
+        f"{api_client.base_url}/sessions/{session}/messages",
+        json={"content": "Reply briefly."},
+        headers={**api_client.scope_header, "Accept": "text/event-stream"},
+    ) as response:
         assert response.status_code == 200
+        async for line in response.aiter_lines():
+            if line.startswith("data: "):
+                break
+        else:
+            pytest.fail("No event received before disconnect")
+    history = await api_client.get_messages(session)
+    assert [msg["content"] for msg in history if msg["role"] == "user"] == ["Reply briefly."]
 
-    async def test_stream_recovery(self, api_client, session) -> None:
-        """Test stream can recover and continue."""
-        # Initial stream
-        await api_client.stream_sse(
-            f"/sessions/{session}/messages", {"content": "First stream"}, max_events=10
-        )
 
-        # Continue with regular message
-        response = await api_client.send_message(session, "Continuation")
-        assert response.status_code == 200
+async def test_abort_after_disconnect_preserves_accepted_input(api_client, session):
+    await _disconnect_after_acceptance(api_client, session)
+    path = f"/sessions/{session}"
+    abort = await api_client.post(f"{path}/abort")
+    assert abort.status_code == 200
+    assert abort.json()["success"] is True
+    runs = await api_client.get(f"{path}/runs")
+    assert runs.status_code == 200
+    [run] = runs.json()["runs"]
+    detail = await api_client.get(path)
+    assert detail.status_code == 200
+    # A fast provider can finish before the abort reaches the server.
+    if run["status"] == "done":
+        assert detail.json()["status"] == "idle"
+    else:
+        assert run["status"] == "aborted"
+        assert detail.json()["status"] == "aborted"
+        rejected = await api_client.post(f"{path}/messages", json={"content": "Next turn"})
+        assert rejected.status_code == 409
+    users = [msg for msg in await api_client.get_messages(session) if msg["role"] == "user"]
+    assert [msg["metadata"]["run_id"] for msg in users] == [run["id"]]
 
-        # Another stream
-        events = await api_client.stream_sse(
-            f"/sessions/{session}/messages", {"content": "Second stream"}, max_events=10
-        )
 
-        assert len(events) > 0, "Stream recovery failed"
+class DisconnectedRunStillActiveError(AssertionError):
+    """The original request closed while the session remained active."""
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=DisconnectedRunStillActiveError,
+    reason="Early native SSE disconnect can leave a session active and block the next turn",
+)
+async def test_follow_up_after_interrupted_submission(api_client, session):
+    path = f"/sessions/{session}"
+    try:
+        await _disconnect_after_acceptance(api_client, session)
+        for _ in range(100):
+            detail = await api_client.get(path)
+            assert detail.status_code == 200
+            if detail.json()["status"] != "active":
+                break
+            await asyncio.sleep(0.1)
+        reply = await api_client.post(f"{path}/messages", json={"content": "Next turn"})
+        if reply.status_code == 409 and detail.json()["status"] == "active":
+            raise DisconnectedRunStillActiveError("Still active after ten seconds")
+        assert reply.status_code == 200
+        assert "event: done" in reply.text
+    finally:
+        await api_client.post(f"{path}/abort")

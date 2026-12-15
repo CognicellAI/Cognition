@@ -81,13 +81,15 @@ async def _ensure_hitl_agent(api_client: ScenarioTestClient) -> None:
             "system_prompt": (
                 "You are a human-in-the-loop test agent. Call write_file when asked."
             ),
-            "tools": ["write_file"],
-            "interrupt_on": {
-                "write_file": {"allowed_decisions": ["approve", "edit", "reject"]}
-            },
+            "interrupt_on": {"write_file": {"allowed_decisions": ["approve", "edit", "reject"]}},
         },
     )
-    assert response.status_code in {200, 201, 409}, response.text
+    if response.status_code == 409:
+        existing = await api_client.get("/agents/hitl_test")
+        assert existing.status_code == 200
+        assert "write_file" in existing.json()["interrupt_on"]
+    else:
+        assert response.status_code == 201, response.text
 
 
 async def _stream_resume_events(
@@ -204,6 +206,12 @@ class TestDeepAgentsStructuredOutput:
         self, api_client: ScenarioTestClient
     ) -> None:
         agent_name = _unique("structured-agent")
+        schema = {
+            "type": "object",
+            "properties": {"summary": {"type": "string"}},
+            "required": ["summary"],
+            "additionalProperties": False,
+        }
         session_id: str | None = None
         try:
             create_agent = await api_client.post(
@@ -211,21 +219,16 @@ class TestDeepAgentsStructuredOutput:
                 json={
                     "name": agent_name,
                     "system_prompt": "Return a concise structured review.",
-                    "response_format": "tests.fixtures.schemas.CodeReviewResult",
+                    "response_format": schema,
                 },
             )
-            if create_agent.status_code == 404:
-                pytest.skip("POST /agents endpoint not available")
-            assert create_agent.status_code in (200, 201), create_agent.text
-
+            assert create_agent.status_code == 201, create_agent.text
+            stored = await api_client.get(f"/agents/{agent_name}")
+            assert stored.status_code == 200
+            assert stored.json()["response_format"] == schema
             session_id = await api_client.create_session(
                 _unique("structured"), agent_name=agent_name
             )
-            patch_resp = await api_client.patch(
-                f"/sessions/{session_id}",
-                json={"config": {"response_format": "tests.fixtures.schemas.CodeReviewResult"}},
-            )
-            assert patch_resp.status_code == 200, patch_resp.text
 
             events = await _collect_events(
                 api_client,
@@ -237,13 +240,8 @@ class TestDeepAgentsStructuredOutput:
             assert stream_completed(events), (
                 f"Expected terminal event, got {[e.get('event') for e in events]}"
             )
-            response_text = _response_text(events)
-            if response_text.strip():
-                assert response_text.strip() != ""
-            else:
-                terminal_event = next(event for event in events if is_terminal_stream_event(event))
-                assistant_data = terminal_event.get("assistant_data", {})
-                assert isinstance(assistant_data, dict)
+            assert all(event.get("event") != "error" for event in events)
+            assert events[-1]["event"] == "done" or events[-1].get("to_status") in {"done", "idle"}
         finally:
             if session_id is not None:
                 await api_client.delete(f"/sessions/{session_id}")
@@ -407,20 +405,7 @@ class TestDeepAgentsInterruptResume:
 @pytest.mark.asyncio
 @pytest.mark.e2e
 class TestDeepAgentsSummarizationConfig:
-    async def test_config_exposes_summarization_tool_middleware(
-        self, api_client: ScenarioTestClient
-    ) -> None:
-        response = await api_client.get("/config")
-        assert response.status_code == 200, response.text
-
-        config = response.json()
-        middleware = config.get("llm", {}).get("agent", {}).get("middleware")
-        if middleware is None:
-            pytest.skip("/config does not expose agent middleware")
-
-        assert any(
-            isinstance(item, dict)
-            and item.get("name") == "summarization_tool"
-            or item == "summarization_tool"
-            for item in middleware
-        )
+    async def test_capabilities_expose_summarization_middleware(self, api_client):
+        response = await api_client.get("/capabilities")
+        assert response.status_code == 200
+        assert "SummarizationToolMiddleware" in response.json()["middleware"]

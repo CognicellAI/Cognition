@@ -314,7 +314,6 @@ markers = [
     "integration: Integration tests (test component interactions)",
     "e2e: End-to-end tests (full workflow)",
     "slow: Slow tests (skip with -m 'not slow')",
-    "mlflow: MLflow integration tests (require MLflow server)",
     "postgres: PostgreSQL integration tests (require COGNITION_TEST_POSTGRES_DSN)",
 ]
 
