@@ -10,6 +10,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from copy import copy, deepcopy
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -35,6 +36,7 @@ from server.app.models import (
 )
 from server.app.storage._checkpoint_telemetry import observe_checkpointer
 from server.app.storage.common import (
+    check_peer_claim,
     effective_scope_key,
     make_message,
     make_runtime_task,
@@ -273,6 +275,10 @@ class MemoryStorageBackend:
         """Delete a session."""
         if await self.get_session(session_id, effective_scope) is not None:
             self._session_requests = {key: record for key, record in self._session_requests.items() if record[0] != session_id}
+            self._outbound_a2a_calls = {
+                k: v for k, v in self._outbound_a2a_calls.items()
+                if (v.session_id, v.scope_key) != (session_id, effective_scope_key(effective_scope))
+            }
             del self._sessions[session_id]
             # Also delete associated messages
             self._messages = {k: v for k, v in self._messages.items() if v.session_id != session_id}
@@ -627,6 +633,10 @@ class MemoryStorageBackend:
             del self._messages[message_id]
         for run_id in run_ids:
             self._runs.pop(run_id, None)
+        self._outbound_a2a_calls = {
+            k: v for k, v in self._outbound_a2a_calls.items()
+            if (v.task_id, v.scope_key) != (task_id, effective_scope_key(effective_scope))
+        }
         del self._tasks[task_id]
         return True
 
@@ -893,55 +903,40 @@ class MemoryStorageBackend:
 
     # Outbound A2A call tracking
     async def claim_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
-        message_id: str,
+        self, call: OutboundA2aCallRecord
     ) -> tuple[OutboundA2aCallRecord, bool]:
-        key = (thread_id, tool_call_id)
+        """Claim once, returning the existing operation on a retry."""
+        key = (call.thread_id, call.operation_id)
         existing = self._outbound_a2a_calls.get(key)
         if existing is not None:
-            return copy(existing), False
-        now = now_utc_iso()
-        record = OutboundA2aCallRecord(
-            thread_id=thread_id,
-            tool_call_id=tool_call_id,
-            message_id=message_id,
-            status="pending_send",
-            created_at=now,
-            updated_at=now,
-        )
-        self._outbound_a2a_calls[key] = record
-        return copy(record), True
+            check_peer_claim(existing, call)
+            return deepcopy(existing), False
+        self._outbound_a2a_calls[key] = deepcopy(call)
+        return call, True
 
     async def get_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
+        self, thread_id: str, tool_call_id: str, *, task_id: str | None = None
     ) -> OutboundA2aCallRecord | None:
-        existing = self._outbound_a2a_calls.get((thread_id, tool_call_id))
-        return copy(existing) if existing is not None else None
+        """Inspect the call only when its owner is unambiguous."""
+        matches = [
+            row for row in self._outbound_a2a_calls.values()
+            if row.thread_id == thread_id and row.tool_call_id == tool_call_id
+            and (task_id is None or row.task_id == task_id)
+        ]
+        return deepcopy(matches[0]) if len(matches) == 1 else None
 
     async def update_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
-        *,
-        status: str,
-        external_task_id: str | None = None,
-        result_json: Any | None = None,
+        self, call: OutboundA2aCallRecord
     ) -> OutboundA2aCallRecord:
-        key = (thread_id, tool_call_id)
-        existing = self._outbound_a2a_calls.get(key)
-        if existing is None:
-            raise ValueError(f"Outbound A2A call not found: {thread_id}/{tool_call_id}")
-        existing.status = status
-        if external_task_id is not None:
-            existing.external_task_id = external_task_id
-        if result_json is not None:
-            existing.result_json = result_json
-        existing.updated_at = now_utc_iso()
-        return copy(existing)
+        """Advance a call only from the observed version."""
+        key = (call.thread_id, call.operation_id)
+        current = self._outbound_a2a_calls.get(key)
+        if current is None or current.version != call.version:
+            raise ValueError("Stale outbound operation")
+        check_peer_claim(current, call)
+        saved = replace(call, version=call.version + 1, updated_at=now_utc_iso())
+        self._outbound_a2a_calls[key] = deepcopy(saved)
+        return saved
 
     # Health check
     async def health_check(self) -> dict[str, Any]:

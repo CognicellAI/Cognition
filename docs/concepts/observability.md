@@ -223,16 +223,12 @@ enable direct MLflow or LangSmith autolog destination modes; LangSmith's
 OTel-only bridge is used only as an in-process instrumentation adapter that
 emits through Cognition's global OpenTelemetry provider.
 
-### Offline Evaluation Pipeline
+### Offline evaluation
 
-The evaluation pipeline runs independently of the live server. It replays sessions from the `StorageBackend`, scores them with built-in scorers, and logs results as MLflow runs.
-
-Built-in scorers:
-- **Faithfulness** — LLM-as-judge scoring whether the response is grounded in sources
-- **Relevance** — Whether the response addresses the question
-- **Tool efficiency** — Whether the agent used the minimum necessary tool calls
-
-See `MLFLOW-INTEROPERABILITY.md` in the repository root for the full evaluation workflow.
+Cognition 0.18 exports traces for analysis. An operator can use exported
+traces and a separate evaluation tool to score selected runs. Session replay,
+built-in quality scorers and an automated MLflow evaluation job remain
+planned work. Trace export alone does not measure answer quality.
 
 ---
 

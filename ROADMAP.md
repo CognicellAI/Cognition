@@ -1,5 +1,16 @@
 # Cognition Roadmap
 
+## Outbound A2A task lifecycle
+
+Layers 2, 4 and 6, large effort. The 0.18 candidate uses the existing task,
+checkpoint and peer contracts to enforce deployment, Agent and caller policy
+together. Replay belongs to one scoped task and request. The runtime separates
+authorization, input, waiting and uncertain delivery. Migration 013 preserves
+unbound 012 records without adopting them into new tasks. Standalone tests
+cover denial without network calls, restart and multi-turn recovery. Memory,
+SQLite and PostgreSQL tests cover sibling-safe task deletion and retention.
+See the [builder walkthrough](docs/guides/a2a.md#delegate-a-task-to-a-peer).
+
 ## MicroVM sandbox as tool
 
 Layer 3 execution and Layer 4 graph construction, medium effort. Reuse pinned

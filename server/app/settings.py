@@ -416,14 +416,14 @@ class Settings(BaseSettings):
     outbound_a2a_peer_idempotent_message_id: bool = Field(
         default=False,
         alias="COGNITION_OUTBOUND_A2A_PEER_IDEMPOTENT_MESSAGE_ID",
-        description="Default flag indicating whether outbound A2A peers guarantee messageId deduplication.",
+        description="Allow explicit retries only when all reachable peers guarantee messageId deduplication.",
     )
     outbound_a2a_workload_token_file: Path | None = Field(
         default=None,
         alias="COGNITION_OUTBOUND_A2A_WORKLOAD_TOKEN_FILE",
         description="Path to the mounted workload bearer token file used when calling the outbound A2A gateway.",
     )
-    outbound_a2a_workload_token: str | None = Field(
+    outbound_a2a_workload_token: SecretStr | None = Field(
         default=None,
         alias="COGNITION_OUTBOUND_A2A_WORKLOAD_TOKEN",
         description="Inline workload bearer token used when calling the outbound A2A gateway.",

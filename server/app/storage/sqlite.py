@@ -40,6 +40,7 @@ from server.app.models import (
 from server.app.storage._checkpoint_telemetry import observe_checkpointer
 from server.app.storage.backend import StorageBackend
 from server.app.storage.common import (
+    check_peer_claim,
     effective_scope_key,
     make_message,
     make_runtime_task,
@@ -48,6 +49,7 @@ from server.app.storage.common import (
     make_session_run,
     merge_session_config,
     now_utc_iso,
+    peer_record,
 )
 from server.app.storage.message_projection import project_checkpoint_messages
 
@@ -128,6 +130,7 @@ class SqliteStorageBackend:
         """Initialize the database schema from centralized schema definitions."""
         from sqlalchemy import create_engine
 
+        from server.app.storage.outbound_migration import upgrade_peer_calls
         from server.app.storage.schema import metadata
 
         # Generate DDL statements from centralized schema for SQLite dialect
@@ -141,7 +144,9 @@ class SqliteStorageBackend:
             # LangGraph uses WAL for checkpoints. Set it before concurrent runs
             # can hold read transactions and contend on the journal-mode switch.
             conn.exec_driver_sql("PRAGMA journal_mode=WAL").close()
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
             metadata.create_all(conn)
+            upgrade_peer_calls(conn)
 
         logger.info(
             "SQLite storage initialized",
@@ -440,6 +445,10 @@ class SqliteStorageBackend:
                 (session_id, effective_scope_key(effective_scope)),
             )
             if cursor.rowcount > 0:
+                await db.execute(
+                    "DELETE FROM outbound_a2a_calls WHERE session_id=? AND scope_key=?",
+                    (session_id, effective_scope_key(effective_scope)),
+                )
                 logger.info(
                     "Session deleted",
                     session_id=session_id,
@@ -497,7 +506,7 @@ class SqliteStorageBackend:
             )).fetchone()
             if row is None:
                 return False
-            for table in ("session_events", "session_runs", "runtime_tasks"):
+            for table in ("outbound_a2a_calls", "session_events", "session_runs", "runtime_tasks"):
                 await db.execute(f"DELETE FROM {table} WHERE session_id=? AND scope_key=?",
                                  (session_id, scope_key))
             await db.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
@@ -944,6 +953,10 @@ class SqliteStorageBackend:
         scope_key = effective_scope_key(effective_scope)
         async with self._connection() as db:
             await db.execute(
+                "DELETE FROM outbound_a2a_calls WHERE task_id=? AND scope_key=?",
+                (task_id, scope_key),
+            )
+            await db.execute(
                 "DELETE FROM session_events WHERE task_id = ? AND scope_key = ?",
                 (task_id, scope_key),
             )
@@ -1376,91 +1389,75 @@ class SqliteStorageBackend:
                 self._store = None
 
     async def claim_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
-        message_id: str,
+        self, call: OutboundA2aCallRecord
     ) -> tuple[OutboundA2aCallRecord, bool]:
+        """Claim once, returning the existing operation on a retry."""
         now = now_utc_iso()
-        async with self._connection() as db:
-            cursor = await db.execute(
-                """
-                INSERT OR IGNORE INTO outbound_a2a_calls (
-                    thread_id, tool_call_id, message_id, status, external_task_id, result_json, created_at, updated_at
-                ) VALUES (?, ?, ?, 'pending_send', NULL, NULL, ?, ?)
-                """,
-                (thread_id, tool_call_id, message_id, now, now),
-            )
-            claimed = bool(cursor.rowcount == 1)
-        record = await self.get_outbound_a2a_call(thread_id, tool_call_id)
-        if record is None:
-            raise RuntimeError("Failed to read claimed outbound A2A call record")
-        return record, claimed
+        async with self._connection(immediate=True) as db:
+            db.row_factory = aiosqlite.Row
+            legacy = await (await db.execute(
+                """SELECT 1 FROM outbound_a2a_calls WHERE thread_id=? AND tool_call_id=? AND task_id IS NULL""",
+                (call.thread_id, call.tool_call_id,),
+            )).fetchone()
+            if legacy is not None:
+                raise ValueError("Legacy outbound call requires reconciliation")
+            inserted = await (await db.execute(
+                """INSERT INTO outbound_a2a_calls (
+                    thread_id, operation_id, tool_call_id, task_id, session_id, scope_key,
+                    target_digest, request_digest, message_id, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'delivery_uncertain', ?, ?)
+                ON CONFLICT (thread_id, operation_id) DO NOTHING RETURNING *""",
+                (call.thread_id, call.operation_id, call.tool_call_id, call.task_id,
+                call.session_id, call.scope_key, call.target_digest, call.request_digest,
+                call.message_id, now, now,),
+            )).fetchone()
+            if inserted is not None:
+                return peer_record(inserted), True
+            row = await (await db.execute(
+                """SELECT * FROM outbound_a2a_calls WHERE thread_id=? AND operation_id=?""",
+                (call.thread_id, call.operation_id,),
+            )).fetchone()
+            if row is None:
+                raise ValueError("Outbound operation unavailable")
+            existing = peer_record(row)
+            check_peer_claim(existing, call)
+            return existing, False
 
     async def get_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
+        self, thread_id: str, tool_call_id: str, *, task_id: str | None = None
     ) -> OutboundA2aCallRecord | None:
+        """Inspect the call only when its owner is unambiguous."""
         async with self._connection() as db:
-            async with db.execute(
-                """
-                SELECT thread_id, tool_call_id, message_id, status, external_task_id, result_json, created_at, updated_at
-                FROM outbound_a2a_calls
-                WHERE thread_id = ? AND tool_call_id = ?
-                """,
-                (thread_id, tool_call_id),
-            ) as cursor:
-                row = await cursor.fetchone()
-        if row is None:
-            return None
-        return OutboundA2aCallRecord(
-            thread_id=str(row[0]),
-            tool_call_id=str(row[1]),
-            message_id=str(row[2]),
-            status=str(row[3]),
-            external_task_id=str(row[4]) if row[4] is not None else None,
-            result_json=json.loads(row[5]) if row[5] is not None else None,
-            created_at=str(row[6]),
-            updated_at=str(row[7]),
-        )
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                """SELECT * FROM outbound_a2a_calls WHERE thread_id=? AND tool_call_id=?
+                AND (CAST(? AS TEXT) IS NULL OR task_id=?) LIMIT 2""",
+                (thread_id, tool_call_id, task_id, task_id,),
+            )).fetchall()
+        matches = list(rows)
+        return peer_record(matches[0]) if len(matches) == 1 else None
 
     async def update_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
-        *,
-        status: str,
-        external_task_id: str | None = None,
-        result_json: Any | None = None,
+        self, call: OutboundA2aCallRecord
     ) -> OutboundA2aCallRecord:
-        now = now_utc_iso()
+        """Advance a call only from the observed version."""
         async with self._connection() as db:
-            cursor = await db.execute(
-                """
-                UPDATE outbound_a2a_calls
-                SET status = ?,
-                    external_task_id = COALESCE(?, external_task_id),
-                    result_json = CASE WHEN ? THEN ? ELSE result_json END,
-                    updated_at = ?
-                WHERE thread_id = ? AND tool_call_id = ?
-                """,
-                (
-                    status,
-                    external_task_id,
-                    result_json is not None,
-                    json.dumps(result_json) if result_json is not None else None,
-                    now,
-                    thread_id,
-                    tool_call_id,
-                ),
-            )
-            if cursor.rowcount != 1:
-                raise ValueError(f"Outbound A2A call not found: {thread_id}/{tool_call_id}")
-        record = await self.get_outbound_a2a_call(thread_id, tool_call_id)
-        if record is None:
-            raise RuntimeError("Failed to read updated outbound A2A call record")
-        return record
+            db.row_factory = aiosqlite.Row
+            row = await (await db.execute(
+                """UPDATE outbound_a2a_calls SET status=?, external_task_id=?, external_context_id=?,
+                result_json=?, resume_count=?, updated_at=?, version=version+1
+                WHERE thread_id=? AND operation_id=? AND version=?
+                AND task_id=? AND session_id=? AND scope_key=? AND tool_call_id=?
+                AND target_digest=? AND request_digest=? RETURNING *""",
+                (call.status, call.external_task_id, call.external_context_id,
+                json.dumps(call.result_json) if call.result_json is not None else None,
+                call.resume_count, now_utc_iso(), call.thread_id, call.operation_id, call.version,
+                call.task_id, call.session_id, call.scope_key, call.tool_call_id,
+                call.target_digest, call.request_digest),
+            )).fetchone()
+        if row is None:
+            raise ValueError("Stale outbound operation")
+        return peer_record(row)
 
     # Health check
     async def health_check(self) -> dict[str, Any]:

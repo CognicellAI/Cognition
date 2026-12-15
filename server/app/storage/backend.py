@@ -474,32 +474,21 @@ class RuntimeStore(Protocol):
         ...
 
     async def claim_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
-        message_id: str,
+        self, call: OutboundA2aCallRecord
     ) -> tuple[OutboundA2aCallRecord, bool]:
-        """Atomically create or return an outbound A2A call record."""
+        """Claim once, returning the existing operation on a retry."""
         ...
 
     async def get_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
+        self, thread_id: str, tool_call_id: str, *, task_id: str | None = None
     ) -> OutboundA2aCallRecord | None:
-        """Fetch an outbound A2A call record by thread and tool call ID."""
+        """Inspect the call only when its owner is unambiguous."""
         ...
 
     async def update_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
-        *,
-        status: str,
-        external_task_id: str | None = None,
-        result_json: Any | None = None,
+        self, call: OutboundA2aCallRecord
     ) -> OutboundA2aCallRecord:
-        """Update status/result of an outbound A2A call record."""
+        """Advance a call only from the observed version."""
         ...
 
 
@@ -846,32 +835,21 @@ class StorageBackend(Protocol):
 
     # Lifecycle operations
     async def claim_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
-        message_id: str,
+        self, call: OutboundA2aCallRecord
     ) -> tuple[OutboundA2aCallRecord, bool]:
-        """Atomically create or return an outbound A2A call record."""
+        """Claim once, returning the existing operation on a retry."""
         ...
 
     async def get_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
+        self, thread_id: str, tool_call_id: str, *, task_id: str | None = None
     ) -> OutboundA2aCallRecord | None:
-        """Fetch an outbound A2A call record by thread and tool call ID."""
+        """Inspect the call only when its owner is unambiguous."""
         ...
 
     async def update_outbound_a2a_call(
-        self,
-        thread_id: str,
-        tool_call_id: str,
-        *,
-        status: str,
-        external_task_id: str | None = None,
-        result_json: Any | None = None,
+        self, call: OutboundA2aCallRecord
     ) -> OutboundA2aCallRecord:
-        """Update status/result of an outbound A2A call record."""
+        """Advance a call only from the observed version."""
         ...
 
     async def initialize(self) -> None:

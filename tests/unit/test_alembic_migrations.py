@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import aiosqlite
+import pytest
 
 from server.app.protocols.a2a.card import build_agent_card_for_agent
 from server.app.storage.common import canonical_json_digest, effective_scope_key
@@ -58,7 +59,7 @@ async def test_alembic_upgrade_head_creates_runtime_task_schema(tmp_path: Path) 
             artifact_columns = {str(row[1]) async for row in cursor}
 
     assert version is not None
-    assert version[0] == "012"
+    assert version[0] == "013"
     assert "outbound_a2a_calls" in tables
     assert "runtime_tasks" in tables
     assert "task_id" in run_columns
@@ -314,7 +315,7 @@ async def test_v013_migration_backfills_scope_keys_and_manifests(
         ) as cursor:
             config_row = await cursor.fetchone()
 
-    assert version == ("012",)
+    assert version == ("013",)
     assert session_scope_key == (expected_scope_key,)
     assert run_row == (
         expected_scope_key,
@@ -470,7 +471,7 @@ async def test_v014_migration_normalizes_persisted_agent_definitions(
         ).fetchone()
 
     assert version is not None
-    assert version[0] == "012"
+    assert version[0] == "013"
     assert json.loads(rows["rc4-agent"]["definition"]) == expected_rc4
     assert rows["rc4-agent"]["revision"] == 5
     assert rows["rc4-agent"]["definition_digest"] == canonical_json_digest(expected_rc4)
@@ -571,3 +572,39 @@ def test_preflight_database_failure_preserves_driver_credentials():
     assert result.exit_code == 2
     assert "Could not inspect configuration" in result.output
     assert "secret-fixture" not in result.output
+
+
+async def test_preserve_unowned_peer_call_on_012_upgrade(tmp_path: Path) -> None:
+    """Exercise the physical 012 schema, independent of current metadata."""
+    from server.app.agent.outbound_a2a import OutboundA2aTarget, new_peer_call
+    from server.app.storage.sqlite import SqliteStorageBackend
+
+    database = tmp_path / "old-calls.db"
+    code, output = await _run_alembic(database, "upgrade", "012")
+    assert code == 0, output
+    async with aiosqlite.connect(database) as db:
+        await db.executescript("""
+            DROP TABLE outbound_a2a_calls;
+            CREATE TABLE outbound_a2a_calls (
+                thread_id TEXT, tool_call_id TEXT, message_id TEXT, status TEXT,
+                external_task_id TEXT, result_json JSON, created_at TEXT, updated_at TEXT,
+                PRIMARY KEY (thread_id, tool_call_id)
+            );
+            INSERT INTO outbound_a2a_calls VALUES
+              ('old-thread','call','mid','completed',NULL,'{"result":"old"}','2026','2026');
+        """)
+    code, output = await _run_alembic(database, "upgrade", "head")
+    assert code == 0, output
+    store = SqliteStorageBackend(str(database), str(tmp_path))
+    await store.initialize()
+    try:
+        old = await store.get_outbound_a2a_call("old-thread", "call")
+        assert old and old.task_id is None and old.result_json == {"result": "old"}
+        with pytest.raises(ValueError, match="reconciliation"):
+            await store.claim_outbound_a2a_call(new_peer_call(
+                thread_id="old-thread", tool_call_id="call", session_id="session",
+                task_id="new", target=OutboundA2aTarget(url="https://peer.example"),
+                scope={}, parts=[{"text": "new"}],
+            ))
+    finally:
+        await store.close()
