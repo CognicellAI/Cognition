@@ -42,12 +42,19 @@ runtime. It runs the unchanged official A2A TCK revision pinned in
 `.github/workflows/a2a-conformance.yml` against Cognition's deterministic
 test-only fixture.
 
-1. Pull requests run all applicable `MUST` requirements and preserve the
-   resulting non-blocking compatibility evidence.
+1. Ordinary PRs run the `MUST` suite. PRs from `release/*` run the full suite
+   on GitHub's test merge. The fixture uses Python 3.12. Run the TCK with
+   `uv sync --locked --python 3.15` in its own checkout and invoke its
+   `.venv/bin/python run_tck.py` against the fixture.
 2. The pre-release workflow must run the full suite for the exact candidate
    commit.
 3. Review `COGNITION-EXPLANATION.md` in the uploaded evidence and record the
    reviewer, review date, and workflow URL in the release PR.
+   - Confirm the archive identifies the intended commit, suite and upstream
+     revision. Verify that the JSON-RPC result for `CORE-SEND-003` is `PASS`.
+   - Review the manual verification list and untested requirements separately.
+     Record any outstanding deployment checks. The score includes untested
+     requirements and excludes skipped and manual checks.
    - Confirm every failed requirement has a documented Cognition assessment.
    - An `upstream-tck-defect` classification must identify the exact pinned TCK
      revision, explain why changing Cognition would violate the protocol, and
