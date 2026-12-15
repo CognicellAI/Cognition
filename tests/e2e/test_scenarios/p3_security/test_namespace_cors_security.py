@@ -1,135 +1,52 @@
-"""P3-SEC-5 Business Scenarios: CORS.
-
-As a platform engineer deploying Cognition,
-I want CORS properly configured so that cross-origin attacks are prevented.
-
-Business Value:
-- CORS tightening prevents CSRF attacks from malicious websites
-- Defense in depth for multi-tenant deployments
-"""
-
-from __future__ import annotations
+"""CORS and response headers on a server using the default browser policy."""
 
 import pytest
 
-
-@pytest.mark.asyncio
-class TestCORSSecurity:
-    """Test P3-SEC-5: CORS Default Tightening."""
-
-    async def test_cors_not_wildcard_by_default(self, api_client) -> None:
-        """CORS origins does not default to wildcard (*)."""
-        response = await api_client.get("/config")
-
-        if response.status_code == 200:
-            data = response.json()
-            cors_origins = data.get("cors_origins", [])
-
-            # Should not be wildcard
-            assert "*" not in cors_origins, "CORS origins should not default to wildcard"
-
-    async def test_cors_preflight_responds_correctly(self, api_client) -> None:
-        """CORS preflight requests receive proper response."""
-        # Make OPTIONS request with CORS headers
-        response = await api_client.client.options(
-            f"{api_client.base_url}/sessions",
-            headers={
-                "Origin": "http://localhost:3000",
-                "Access-Control-Request-Method": "POST",
-            },
-        )
-
-        # Should return appropriate CORS headers
-        assert response.status_code in [200, 204, 403]
-
-    async def test_cors_blocks_unauthorized_origin(self, api_client) -> None:
-        """CORS blocks requests from unauthorized origins."""
-        import httpx
-
-        # Make request from unauthorized origin
-        async with httpx.AsyncClient() as client:
-            response = await client.get(
-                f"{api_client.base_url}/health",
-                headers={"Origin": "https://malicious-site.com"},
-            )
-
-            # Should either block or not include CORS headers for unauthorized origin
-            assert response.status_code in [200, 403]
-
-    async def test_cors_allows_authorized_origin(self, api_client) -> None:
-        """CORS allows requests from authorized origins."""
-        import httpx
-
-        # Make request from authorized origin (localhost)
-        async with httpx.AsyncClient() as client:
-            response = await client.get(
-                f"{api_client.base_url}/health",
-                headers={"Origin": "http://localhost:3000"},
-            )
-
-            # Should succeed
-            assert response.status_code == 200
-
-    async def test_cors_headers_present_on_authorized(self, api_client) -> None:
-        """CORS headers present on authorized origin requests."""
-        import httpx
-
-        async with httpx.AsyncClient() as client:
-            response = await client.get(
-                f"{api_client.base_url}/health",
-                headers={"Origin": "http://localhost:3000"},
-            )
-
-            # Check for CORS headers
-            if "access-control-allow-origin" in response.headers:
-                allowed_origin = response.headers["access-control-allow-origin"]
-                print(f"\n  CORS allowed origin: {allowed_origin}")
+pytestmark = [pytest.mark.asyncio, pytest.mark.e2e]
+ALLOWED = "http://localhost:3000"
+DENIED = "https://unlisted.invalid"
 
 
-@pytest.mark.asyncio
-class TestSecurityConfigurationValidation:
-    """Test security configuration validation."""
+async def test_credentialed_preflight_and_stream(api_client, session):
+    url = f"/sessions/{session}/messages"
+    preflight = await api_client.client.options(
+        f"{api_client.base_url}{url}",
+        headers={
+            "Origin": ALLOWED,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert preflight.status_code == 200
+    assert "POST" in preflight.headers["access-control-allow-methods"].split(", ")
+    reply = await api_client.post(
+        url,
+        headers={"Origin": ALLOWED, "Accept": "text/event-stream"},
+        json={"content": "Reply briefly."},
+    )
+    assert reply.status_code == 200
+    assert reply.headers["content-type"].startswith("text/event-stream")
+    for response in (preflight, reply):
+        assert response.headers["access-control-allow-origin"] == ALLOWED
+        assert response.headers["access-control-allow-credentials"] == "true"
+        assert "origin" in response.headers["vary"].lower()
 
-    async def test_security_settings_documented(self, api_client) -> None:
-        """Security settings are documented in config."""
-        response = await api_client.get("/config")
 
-        if response.status_code == 200:
-            data = response.json()
+async def test_unlisted_origin_cannot_read_responses(api_client):
+    preflight = await api_client.client.options(
+        f"{api_client.base_url}/sessions",
+        headers={"Origin": DENIED, "Access-Control-Request-Method": "POST"},
+    )
+    assert preflight.status_code == 400
+    assert "access-control-allow-origin" not in preflight.headers
+    response = await api_client.get("/sessions", headers={"Origin": DENIED})
+    assert response.status_code == 200
+    assert "access-control-allow-origin" not in response.headers
 
-            # Security-related settings should be present or documented
-            security_keywords = ["cors", "security", "trust", "auth"]
-            config_str = str(data).lower()
 
-            found_keywords = [kw for kw in security_keywords if kw in config_str]
-            print(f"\n  Security keywords found: {found_keywords}")
-
-    async def test_production_security_recommendations(self, api_client) -> None:
-        """Security recommendations for production deployments."""
-        response = await api_client.get("/config")
-
-        if response.status_code == 200:
-            data = response.json()
-
-            # Document security recommendations
-            recommendations = []
-
-            cors_origins = data.get("cors_origins", [])
-            if "*" in cors_origins:
-                recommendations.append("WARNING: CORS set to wildcard (*)")
-
-            if recommendations:
-                print(f"\n  Security recommendations: {recommendations}")
-
-    async def test_session_scoping_security(self, api_client) -> None:
-        """Session scoping provides security isolation."""
-        # Create session with scoping headers
-        response = await api_client.post(
-            "/sessions",
-            json={"title": "Security Test Session"},
-            headers={"X-Scope-User": "test-user-1"},
-        )
-
-        if response.status_code == 201:
-            print("\n  Session created with scoping")
-            # Session scoping provides tenant isolation
+async def test_browser_response_headers(api_client):
+    response = await api_client.get("/sessions", headers={"Origin": ALLOWED})
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == ALLOWED
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"

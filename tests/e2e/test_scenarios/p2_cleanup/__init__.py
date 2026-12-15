@@ -1,1 +1,1 @@
-"""P2 Cleanup scenarios - LangGraph alignment tests."""
+"""Message persistence and pagination scenarios."""

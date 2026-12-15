@@ -8,14 +8,17 @@ For the implementation model and design boundaries, start with
 
 ## 1. Enable A2A
 
-A2A routes are enabled by default. Ensure the deployment does not set:
+Cognition enables inbound A2A routes by default. Set
+`COGNITION_A2A_ENABLED=false` to disable them. Each Agent also needs
+`a2a.exposed: true`. Check that the runtime has an admitted
+[provider binding](configuration.md#provider-bindings) before sending work.
 
-```bash
-COGNITION_A2A_ENABLED=false
-```
-
-This deployment setting only mounts the protocol surface. Each agent must also
-opt in individually.
+The API examples represent requests **after** trusted ingress has verified
+the caller and injected the account scope. To reproduce them on a trusted
+local server, set `COGNITION_SCOPING_ENABLED=true` and
+`COGNITION_SCOPE_KEYS='["account"]'` and provision the Agent and provider in
+the `acme` account. For the unscoped [quick start](getting-started.md), omit
+the scope headers and keep the Agent and provider in the empty scope.
 
 ## 2. Configure the agent
 
@@ -142,6 +145,16 @@ curl -X POST http://localhost:8000/a2a/document-agent \
 JSON
 ```
 
+Check the JSON-RPC envelope for `error` even on HTTP `200`. Use
+`Content-Type: application/json` and `A2A-Version: 1.0`. A numeric patch such
+as `1.0.1` negotiates to `1.0`. Unsupported versions return `-32009` and
+unsupported media types return `-32005`.
+
+For a task response, save `result.task.id` and `result.task.contextId`.
+`GetTask` takes `{"id":"<task-id>"}` as its params and returns the task
+directly in `result`. Compare [the response shapes](api-reference.md#a2a-protocol)
+before extracting status or timestamps.
+
 See [Message Parts and Artifacts](../concepts/a2a/message-parts.md) before
 accepting files or remote references. URL Parts are stored as references and are
 not downloaded automatically. Part and Message metadata are preserved as
@@ -149,7 +162,8 @@ untrusted application context; they never override Cognition scope or policy.
 
 ## 6. Stream a response
 
-Send the same message with `method: SendStreamingMessage`. The response is an
+For a new turn, use `method: SendStreamingMessage` with a fresh `messageId`.
+Reuse an ID only to retry the same delivery. The response is an
 A2A JSON-RPC event stream containing ordered task, status, message, and artifact
 updates. Use `SubscribeToTask` to reconnect to an existing non-terminal task.
 

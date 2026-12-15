@@ -41,23 +41,6 @@ async def server():
 
     with tempfile.TemporaryDirectory(prefix="cognition-e2e-") as tmpdir:
         workspace = Path(tmpdir)
-        agents_dir = workspace / ".cognition" / "agents"
-        agents_dir.mkdir(parents=True)
-        (agents_dir / f"{E2E_DEFAULT_AGENT_NAME}.yaml").write_text(
-            "name: default\n"
-            "description: Explicitly provisioned E2E test agent.\n"
-            "system_prompt: You are a helpful E2E test agent.\n"
-            "mode: primary\n",
-            encoding="utf-8",
-        )
-        (agents_dir / f"{E2E_READONLY_AGENT_NAME}.yaml").write_text(
-            "name: readonly\n"
-            "description: Explicitly provisioned read-only E2E test agent.\n"
-            "system_prompt: You are a careful read-only E2E test agent.\n"
-            "mode: primary\n",
-            encoding="utf-8",
-        )
-
         port = _find_free_port()
         metrics_port = _find_free_port()
 
@@ -65,7 +48,8 @@ async def server():
         env["COGNITION_PORT"] = str(port)
         env["COGNITION_HOST"] = "127.0.0.1"
         env["COGNITION_LOCAL_WORKSPACE_ROOT"] = str(workspace)
-        env["COGNITION_LLM_PROVIDER"] = "mock"
+        env["COGNITION_PERSISTENCE_BACKEND"] = "sqlite"
+        env["COGNITION_PERSISTENCE_URI"] = str(workspace / "state.db")
         env["COGNITION_METRICS_PORT"] = str(metrics_port)
         # Existing E2E tests exercise local/mock execution. Production defaults
         # remain strict; the test deployment opts into standalone development mode.
@@ -126,41 +110,34 @@ async def server():
                 f"stderr: {stderr.decode()[-500:]}"
             )
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
-            await ensure_e2e_provider(client, base_url)
-
-        yield base_url
-
-        # Cleanup
-        process.terminate()
         try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                headers = await detect_scope_headers(client, base_url)
+                await ensure_e2e_provider(client, base_url, headers=headers)
+                for name in (E2E_DEFAULT_AGENT_NAME, E2E_READONLY_AGENT_NAME):
+                    await ensure_e2e_agent(client, base_url, name, headers=headers)
+            yield base_url
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+async def detect_scope_headers(client: httpx.AsyncClient, server: str) -> dict[str, str]:
+    """A scoped deployment requires the test identity even for the config probe."""
+    headers = {"X-Cognition-Scope-User": "test-user"}
+    response = await client.get(f"{server}/config", headers=headers)
+    response.raise_for_status()
+    return headers if response.json()["server"]["scoping_enabled"] else {}
 
 
 @pytest_asyncio.fixture
 async def scope_headers(server: str) -> dict[str, str]:
-    """Detect if session scoping is enabled and return appropriate headers.
-
-    Probes the server's /config endpoint to determine whether scoping
-    is active. Returns ``{"X-Cognition-Scope-User": "test-user"}`` when
-    scoping is enabled, ``{}`` otherwise.
-
-    This allows both API-level and scenario tests to work against
-    deployments with and without scoping without per-test changes.
-    """
-    async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
-        try:
-            resp = await client.get(f"{server}/config")
-            if resp.status_code == 200:
-                config = resp.json()
-                if config.get("server", {}).get("scoping_enabled", False):
-                    return {"X-Cognition-Scope-User": "test-user"}
-        except Exception:
-            pass
-    return {}
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        return await detect_scope_headers(client, server)
 
 
 async def ensure_e2e_agent(

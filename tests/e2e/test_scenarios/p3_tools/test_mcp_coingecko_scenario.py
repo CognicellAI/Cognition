@@ -2,7 +2,7 @@
 
 These tests target the running Cognition API (usually docker-compose at
 ``COGNITION_E2E_URL=http://localhost:8000``) and the public CoinGecko MCP
-server at ``https://mcp.api.coingecko.com/sse``.
+server at ``https://mcp.api.coingecko.com/mcp``.
 """
 
 from __future__ import annotations

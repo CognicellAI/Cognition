@@ -1,137 +1,120 @@
 # Deployment Guide
 
-This guide covers running Cognition in production with PostgreSQL persistence, Docker sandbox execution, and the full observability stack.
-
----
+Use [Getting Started](getting-started.md) for a first local conversation.
+This guide covers the repository's Compose stack, schema upgrades and
+deployment choices for a shared runtime. For an existing installation, review
+[the upgrade steps](#upgrading) and [database recovery](#database-and-session-recovery)
+**before** starting new writers.
 
 ## Overview
 
-The production topology includes 8 services:
+The checked-in `docker-compose.yml` is for trusted development. It enables
+`COGNITION_ALLOW_UNSAFE_LOCAL_EXECUTION=true` and runs Agent commands inside
+the server container with access to its environment and mounts. Review those
+mounts, including the read-only AWS configuration directory, before startup.
+Use an [isolated execution backend](../concepts/sandboxes/index.md) and
+trusted ingress for shared deployments.
 
-| Service | Image | Purpose |
-|---|---|---|
-| `cognition` | `cognition:latest` | The API server |
-| `postgres` | `postgres:16` | Durable session and message storage |
-| `mlflow` | `ghcr.io/mlflow/mlflow:v3.10.0` | Experiment tracking |
-| `prometheus` | `prom/prometheus:latest` | Metrics collection |
-| `grafana` | `grafana/grafana:latest` | Dashboards |
-| `otel-collector` | `otel/opentelemetry-collector-contrib:latest` | Trace collection and routing |
-| `loki` | `grafana/loki:latest` | Log aggregation |
-| `promtail` | `grafana/promtail:latest` | Log shipping from containers |
-
-All services communicate on a `cognition-network` bridge network.
-
----
+| Service | Host port | Purpose |
+| --- | --- | --- |
+| `cognition` | 8000, 9090 | API and runtime metrics |
+| `postgres` | 5432 | Runtime storage |
+| `mlflow` | 5050 | Experiment tracking |
+| `prometheus` | 9091 | Metrics queries |
+| `grafana` | 3000 | Dashboards |
+| `otel-collector` | 4317, 4318, 9464 | OTLP gRPC, OTLP HTTP and exported metrics |
+| `loki` and `promtail` | 3100 for Loki | Log aggregation and shipping |
 
 ## Prerequisites
 
-- Docker Engine 24+ and Docker Compose v2
-- At least 4 GB free RAM for the full stack (2 GB minimum for Cognition + Postgres only)
-- An LLM provider API key
+Use Docker Engine and Docker Compose v2. Keep the published development
+ports private. Use a fresh database for the walkthrough.
 
----
+## Step 1 — Choose the execution backend
 
-## Step 1 — Build the Sandbox Image
-
-The sandbox image is required when `COGNITION_SANDBOX_BACKEND=docker`. It defines the execution environment for agent code.
+Skip the sandbox image build for the default local Compose stack. For the
+Docker backend, run the server on a host with Docker access and build the
+sandbox image separately.
 
 ```bash
 docker build -f Dockerfile.sandbox -t cognition-sandbox:latest .
 ```
 
-The sandbox image is minimal by design: a read-only root filesystem, no shell, no network tools, and only the packages needed to run Python code.
-
----
+The sandbox image includes a non-root user, development tools and a runtime
+server on port 8888. Configure filesystem access and networking in the
+[execution backend](../concepts/sandboxes/docker/index.md).
 
 ## Step 2 — Build the Cognition Image
 
 ```bash
-docker build -t cognition:latest .
+docker compose build cognition
 ```
-
-The `Dockerfile` is a multi-stage build. The final image contains only the application and its runtime dependencies.
-
----
 
 ## Step 3 — Configure Environment
 
-Copy `.env.example` to `.env` and fill in your values:
+Use `.env.example` as a reference for Compose substitutions. The service
+passes only the settings wired into its environment. Adding a name to
+`.env` alone does not forward it into the container.
 
-```bash
-cp .env.example .env
+The default stack requires a trusted `user` scope. Before invoking a model,
+supply a [provider binding](configuration.md#provider-bindings) and its
+credential through the service environment. For example, put this local
+override in `docker-compose.override.yml` and export `OPENAI_API_KEY` on the
+host before launching Compose.
+
+```yaml
+services:
+  cognition:
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY}
+      OPENAI_API_BASE: https://api.openai.com/v1
+      COGNITION_PROVIDER_BINDINGS: >-
+        {"demo":{"scope":{"user":"demo"},"provider":"openai","models":["gpt-4o-mini"],"base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY"}}
 ```
-
-Minimum required settings:
-
-```bash
-# LLM provider (set in .cognition/config.yaml or via API)
-# Config.yaml llm: section is seeded into ConfigRegistry on first startup
-OPENAI_API_KEY=sk-...
-
-# Database (matches docker-compose.yml service)
-COGNITION_PERSISTENCE_BACKEND=postgres
-COGNITION_PERSISTENCE_URI=postgresql://cognition:cognition@postgres:5432/cognition
-POSTGRES_USER=cognition
-POSTGRES_PASSWORD=cognition
-POSTGRES_DB=cognition
-
-# Sandbox
-COGNITION_SANDBOX_BACKEND=docker
-
-# Observability (optional but recommended)
-# NOTE: COGNITION_OTLP_ENDPOINT, OTLP metric export, and trace detail/content
-# settings are proposed for v0.13 curated tracing pending ADR-0002 acceptance.
-COGNITION_LOG_FORMAT=json
-COGNITION_METRICS_ENABLED=true
-COGNITION_METRICS_PORT=9090
-COGNITION_TRACING_ENABLED=true
-COGNITION_OTLP_ENDPOINT=http://otel-collector:4317
-COGNITION_OTLP_MAX_EXPORT_BYTES=3670016
-COGNITION_OTLP_QUEUE_SIZE=2048
-COGNITION_OTLP_EXPORT_TIMEOUT_MS=30000
-COGNITION_OTLP_METRIC_EXPORT_INTERVAL_MS=60000
-COGNITION_TRACE_SAMPLE_RATIO=0.10
-COGNITION_TRACE_DETAIL=standard
-```
-
-MLflow trace routing is configured on the OpenTelemetry Collector, not on the
-Cognition server. Set the Collector's MLflow exporter endpoint and
-`x-mlflow-experiment-id` header, or use the local Compose default:
-`MLFLOW_EXPERIMENT_ID=0`.
-
----
 
 ## Step 4 — Start the Stack
 
-### Full Stack (all 8 services)
+Start all services, or run `docker compose up -d cognition` to include only
+the server and its dependencies, including PostgreSQL and MLflow.
 
 ```bash
-docker-compose up -d
+docker compose up -d
+curl -fsS http://localhost:8000/health
+curl -fsS http://localhost:8000/ready
 ```
 
-### Minimal Stack (Cognition + Postgres only)
+Wait for `{"ready":true}` before using the API. The probes check process and
+storage health. With the override above, provision the provider in the demo
+scope from a trusted local terminal.
 
 ```bash
-docker-compose up -d cognition postgres
+curl -fsS http://localhost:8000/models/providers \
+  -H 'Content-Type: application/json' \
+  -H 'X-Cognition-Scope-User: demo' \
+  -d '{"id":"demo","provider":"openai","model":"gpt-4o-mini","api_key_env":"OPENAI_API_KEY"}'
 ```
 
-### Verify Health
+Select the `demo` binding explicitly on the Agent. This also works if an
+unscoped `default` provider was seeded by a previous local setup.
 
 ```bash
-# Cognition API
-curl -s http://localhost:8000/health | jq .
+curl -fsS http://localhost:8000/agents \
+  -H 'Content-Type: application/json' \
+  -H 'X-Cognition-Scope-User: demo' \
+  -d '{"name":"hello","mode":"primary","system_prompt":"Answer briefly.","provider":"demo","model":"gpt-4o-mini"}'
+```
 
-# PostgreSQL
-docker-compose exec postgres pg_isready -U cognition
+Continue with the session and message requests in
+[Getting Started](getting-started.md). Add `-H 'X-Cognition-Scope-User: demo'`
+to both requests. In a shared deployment, trusted ingress must derive and
+inject the scope for the caller.
 
-# MLflow
-curl -s http://localhost:5000/health
+### Verify observability
 
-# Prometheus
-curl -s http://localhost:9090/-/ready
-
-# Grafana
-curl -s http://localhost:3000/api/health
+```bash
+curl -fsS http://localhost:5050/health
+curl -fsS http://localhost:9091/-/ready
+curl -fsS http://localhost:3000/api/health
 ```
 
 ---
@@ -174,7 +157,7 @@ docker compose run --rm --no-deps cognition cognition db upgrade
 docker compose run --rm --no-deps cognition cognition db current
 
 # Create a new migration (after changing schema.py)
-docker-compose exec cognition cognition db migrate "description"
+docker compose exec cognition cognition db migrate "description"
 ```
 
 ---
@@ -183,38 +166,21 @@ docker-compose exec cognition cognition db migrate "description"
 
 ### Cognition Server
 
-The `cognition` service in `docker-compose.yml` mounts:
-- `/var/run/docker.sock` — Required for the Docker sandbox backend to create containers
-- `./workspace` — Host workspace directory mapped into the container
-
-The Docker-in-Docker socket mount requires that the host's Docker daemon is accessible and that the `cognition` user has permission to use it.
+The repository's Compose service mounts `./workspaces` at `/workspace` and
+`./.cognition` at both `/app/.cognition` and `/workspace/.cognition`. The
+default service uses the local execution backend with no Docker socket mount.
 
 ### PostgreSQL
 
-```yaml
-postgres:
-  image: postgres:16
-  environment:
-    POSTGRES_USER: cognition
-    POSTGRES_PASSWORD: cognition
-    POSTGRES_DB: cognition
-  volumes:
-    - pgdata:/var/lib/postgresql/data
-  healthcheck:
-    test: ["CMD-SHELL", "pg_isready -U cognition"]
-    interval: 10s
-    retries: 5
-```
-
-Data is persisted in the named `pgdata` volume. Back up this volume before upgrades.
+Compose uses the `postgres-data` volume and a PostgreSQL connection URI
+with the `postgresql+asyncpg` driver. Back up the database before upgrades.
 
 ### OTel Collector
 
-The collector receives OTLP gRPC on port 4317, processes traces, and exports them to:
-- MLflow (via OTLP HTTP)
-- Loki (logs via the `loki` exporter)
-
-Configuration: `docker/otel-collector-config.yml`.
+The Collector accepts OTLP gRPC on 4317 and HTTP on 4318. Compose sends
+traces to MLflow through the Collector. Set `MLFLOW_EXPERIMENT_ID` to select
+the experiment (default `0`). See `docker/otel-collector-config.yml` for
+trace routing and the Prometheus exporter.
 
 ### Grafana
 
@@ -250,7 +216,6 @@ Prevent runaway agent workloads from starving other services:
 ```env
 COGNITION_DOCKER_MEMORY_LIMIT=1g
 COGNITION_DOCKER_CPU_LIMIT=2.0
-COGNITION_DOCKER_TIMEOUT=300
 ```
 
 ### Session Scoping
@@ -291,7 +256,7 @@ Set specific origins in production:
 
 ```env
 COGNITION_CORS_ORIGINS=["https://app.example.com"]
-COGNITION_CORS_ALLOW_CREDENTIALS=true
+COGNITION_CORS_CREDENTIALS=true
 ```
 
 ### Secret Management

@@ -16,6 +16,11 @@ All request and response bodies are JSON unless noted. Streaming endpoints retur
   - [`PATCH /sessions/{session_id}`](#patch-sessionssession_id)
   - [`DELETE /sessions/{session_id}`](#delete-sessionssession_id)
   - [`POST /sessions/{session_id}/abort`](#post-sessionssession_idabort)
+  - [Resume an interrupted run](#post-sessionssession_idresume)
+  - [Cancel a session](#post-sessionssession_idcancel)
+  - [Pause a session](#post-sessionssession_idpause)
+  - [Release idle sandbox compute](#post-sessionssession_idsandboxrelease)
+- [Runs and events](#runs-and-events)
 - [Messages](#messages)
   - [`POST /sessions/{session_id}/messages`](#post-sessionssession_idmessages)
   - [`GET /sessions/{session_id}/messages`](#get-sessionssession_idmessages)
@@ -50,8 +55,7 @@ All request and response bodies are JSON unless noted. Streaming endpoints retur
   - [`POST /models/providers/{provider_id}/test`](#post-modelsprovidersprovider_idtest)
 - [Configuration](#configuration)
   - [`GET /config`](#get-config)
-  - [`PATCH /config`](#patch-config)
-  - [`POST /config/rollback`](#post-configrollback)
+  - [Scoped defaults](#scoped-defaults)
 - [Sandbox Profiles](#sandbox-profiles)
   - [`GET /sandbox/profiles`](#get-sandboxprofiles)
   - [`POST /sandbox/profiles`](#post-sandboxprofiles)
@@ -70,7 +74,8 @@ All request and response bodies are JSON unless noted. Streaming endpoints retur
 - [A2A Protocol](#a2a-protocol)
   - [`GET /.well-known/agent-card.json`](#get-well-knownagent-cardjson)
   - [`POST /a2a/{agent_name}`](#post-a2aagent_name)
-  - [Builder-Defined Runtime Scoping](#builder-defined-runtime-scoping)
+- [MCP OAuth authorization handoff](#mcp-oauth-authorization-handoff)
+- [Builder-Defined Runtime Scoping](#builder-defined-runtime-scoping)
 - [Rate Limiting](#rate-limiting)
 - [Error Format](#error-format)
 
@@ -80,30 +85,26 @@ All request and response bodies are JSON unless noted. Streaming endpoints retur
 
 ### `GET /health`
 
-Returns server health status.
+This liveness probe returns `200` without querying storage. The deprecated
+`active_sessions` field is always `null`. The version comes from the running
+server. This example uses v0.18.0.
 
-`active_sessions` counts open non-terminal sessions, including idle sessions
-that can still accept follow-up messages.
-
-**Response `200 OK`:**
 ```json
 {
   "status": "healthy",
-  "version": "0.10.0",
-  "active_sessions": 3,
+  "version": "0.18.0",
+  "active_sessions": null,
   "circuit_breakers": [],
-  "timestamp": "2026-03-19T12:00:00Z"
+  "timestamp": "2026-12-14T12:00:00Z"
 }
 ```
 
 ### `GET /ready`
 
-Readiness probe. Returns `200` when the server has completed startup.
-
-**Response `200 OK`:**
-```json
-{"ready": true}
-```
+Use readiness to decide whether to send traffic. Cognition checks the session
+store and artifact store within a shared three-second timeout. Success returns
+`200` with `{"ready":true}`. A storage failure or timeout returns `503` with
+`{"ready":false}`. Test model credentials separately.
 
 ---
 
@@ -131,7 +132,8 @@ the session to `idle` so the same session can receive follow-up messages.
 |---|---|---|---|
 | `title` | string (max 200) | No | Human-readable label |
 | `agent_name` | string | Yes | Explicit builder-provisioned Agent to bind; must be a known `primary` or `all` Agent at the trusted request scope. Returns `422` if name is unknown. |
-| `metadata` | object | No | Arbitrary builder-defined flat key-value metadata attached to the session |
+| `metadata` | object | No | Flat string metadata for correlation |
+| `idempotency_key` | string | No | Repeat an identical create request in the same scope to retrieve the existing session. Reuse with a different request can return `409`. |
 
 **Headers (when scoping enabled):**
 ```
@@ -181,8 +183,10 @@ curl "http://localhost:8000/sessions?metadata.repository=myorg/myrepo&metadata.p
 **Response `200 OK`:**
 ```json
 {
-  "sessions": [...],
-  "total": 12
+  "sessions": [],
+  "total": 0,
+  "has_more": false,
+  "next_offset": null
 }
 ```
 
@@ -207,10 +211,7 @@ Update session metadata or LLM configuration.
     "pr_number": "43"
   },
   "config": {
-    "provider_id": "my-openai-config",
-    "model": "gpt-4o-mini",
     "temperature": 0.3,
-    "provider": "openai",
     "max_tokens": 2048,
     "recursion_limit": 500
   }
@@ -221,22 +222,18 @@ Update session metadata or LLM configuration.
 
 | Field | Type | Description |
 |---|---|---|
-| `provider_id` | string | Reference a specific `ProviderConfig` by ID from ConfigRegistry. Takes priority over `provider`/`model`. |
+| `provider_id` | string | Provider selector. See the [session persistence limitation](configuration.md#session-config-guidance) before using this field. |
 | `provider` | string | Provider type override: `openai`, `anthropic`, `bedrock`, `openai_compatible`, `google_genai`, `google_vertexai` |
 | `model` | string | Model ID override |
 | `temperature` | float | Temperature (0.0–2.0) |
 | `max_tokens` | int | Max output tokens |
 | `recursion_limit` | int | Max agent ReAct loop depth |
 
-**Provider resolution priority** (highest to lowest): `provider_id` → `provider`+`model` → `AgentDefinition.config` → first enabled ProviderConfig from ConfigRegistry.
-
-**Validation rules:**
-
-- `config.provider_id` selects an exact configured provider row.
-- `config.provider` requires `config.model`.
-- `config.model` without `config.provider` or `config.provider_id` is only accepted when exactly one enabled provider type matches that model.
-- If no enabled provider matches the model, Cognition returns `422`.
-- If multiple enabled provider types match the model, Cognition returns `422` and asks the caller to specify `provider` or `provider_id`.
+A provider override requires a model. A model-only update must match exactly
+one enabled provider record. Missing or ambiguous matches return `422`.
+A successful PATCH does not guarantee that `provider_id` survives a session
+reload in the v0.18 candidate. For a stable target, use an
+[Agent-level binding](configuration.md#session-config-guidance).
 
 **Response `200 OK`:** Updated session object  
 **Response `404 Not Found`**
@@ -294,6 +291,74 @@ run completes successfully, the session returns to `idle`.
 ```
 
 **Response `409 Conflict`:** Session is not in `waiting_for_approval` state.
+
+---
+
+### `POST /sessions/{session_id}/cancel`
+
+Cancel the session and release its sandbox backend. Success returns
+`{"success":true,"message":"Session cancelled","status":"aborted"}`.
+A disallowed state transition returns `409`.
+
+### `POST /sessions/{session_id}/pause`
+
+Transition an active session to `idle`. Other states return `409`. Use
+`/resume` for human approval after an interrupt.
+
+### `POST /sessions/{session_id}/sandbox/release`
+
+Release idle compute without deleting session history or aborting a run.
+Unknown or out-of-scope sessions return `404`. A `200` response contains one
+`status` field.
+
+| Status | Meaning |
+| --- | --- |
+| `busy` | Active or resumable work, or a registered local runtime, prevents release. |
+| `complete` | This process confirmed teardown of its tracked backend for this attempt. |
+| `pending` | Teardown is unconfirmed and this process retained the handle. |
+| `untracked` | This process has no handle. This can happen after a restart, on a different replica or after a successful release whose response was lost. |
+
+Check the provider directly if you need proof of workspace-wide teardown.
+A release response alone cannot establish that another replica has no backend.
+
+## Runs and events
+
+### `GET /sessions/{session_id}/context`
+
+Inspect context policy, scope key names and token estimates without returning
+the message text. Estimates can be null.
+
+### `GET /sessions/{session_id}/runs`
+
+List the session's execution attempts. Use the run ID to follow one attempt.
+
+### `GET /sessions/{session_id}/runs/{run_id}`
+
+Read one run. A run outside this session or scope returns `404`.
+
+### `GET /sessions/{session_id}/events`
+
+Page through retained events. Filter by `run_id`, `event_type` or `visibility`
+(`internal`, `builder`, `end_user`). Pass the last seen sequence as
+`after_sequence`. The default `limit` is 100, clamped to 1–500. Check
+`has_more` before requesting another page.
+
+### `GET /sessions/{session_id}/runs/{run_id}/events/stream`
+
+Replay retained events and follow the run until it reaches a terminal state.
+Each SSE frame has type `runtime_event`, a JSON event payload and a sequence
+as its `id`. Select `visibility=builder` (default) or `visibility=end_user`.
+Keep builder and internal events behind trusted application infrastructure.
+
+```sh
+curl -fsSN -H 'Last-Event-ID: 42' \
+  "http://127.0.0.1:8000/sessions/$session_id/runs/$run_id/events/stream?visibility=end_user"
+```
+
+The cursor is exclusive. `Last-Event-ID` takes precedence over
+`after_sequence` and must be a nonnegative decimal integer in the signed
+64-bit range. Invalid headers return `400`. Keep a separate cursor for each
+run and visibility. Message-token IDs belong to a different stream.
 
 ---
 
@@ -602,7 +667,7 @@ The session remains reusable unless it has moved to a terminal session state.
     "session_id": "session-uuid",
     "role": "assistant",
     "content": "Here are the files in your workspace...",
-    "tool_calls": [...],
+    "tool_calls": [],
     "token_count": null,
     "model_used": "gpt-4o",
     "created_at": "2026-03-02T12:00:01Z"
@@ -616,53 +681,30 @@ The session remains reusable unless it has moved to a terminal session state.
 
 ### `GET /agents`
 
-List all non-hidden agents available in the registry.
+List non-hidden Agents in the trusted scope. Use `limit` (default 100,
+maximum 500) and `offset` to page through results. A fresh scope may be
+empty. The example shows selected fields after provisioning `hello`.
 
-**Response `200 OK`:**
 ```json
 {
   "agents": [
     {
-      "name": "default",
-      "display_name": null,
-      "description": "Full-access coding agent with all tools enabled",
+      "name": "hello",
+      "revision": 1,
       "mode": "primary",
       "hidden": false,
-      "native": true,
-      "a2a": {
-        "exposed": false,
-        "public_interface_url": null,
-        "default_input_modes": ["text/plain", "application/json"],
-        "default_output_modes": ["text/plain", "application/json"],
-        "skills": []
-      },
-      "provider": null,
-      "model": null,
-      "temperature": null,
+      "native": false,
       "config": {
-        "temperature": null,
-        "max_tokens": null,
-        "recursion_limit": null,
-        "tool_token_limit_before_evict": null,
-        "context_policy": null,
         "excluded_tools": [],
         "blocked_tools": [],
-        "provider": null,
-        "model": null,
-        "timeout_seconds": null
+        "sandbox_profile": null,
+        "sandbox_execution_role_arn": null
       },
-      "response_format": null,
-      "interrupt_on": {},
-      "permissions": [],
-      "tools": [],
-      "skills": [],
-      "sandbox_profile": null,
-      "sandbox_execution_role_arn": null,
-      "subagents": [],
-      "async_subagents": [],
-      "system_prompt": "You are a coding agent..."
+      "system_prompt": "Answer briefly."
     }
-  ]
+  ],
+  "has_more": false,
+  "next_offset": null
 }
 ```
 
@@ -695,7 +737,10 @@ Use both fields for the same tool name when you want no model affordance plus a 
 
 ### `POST /agents`
 
-Create or replace an agent definition in the ConfigRegistry.
+Create or replace an Agent definition in the current scope. Send
+`If-None-Match: *` for create-only writes. To prevent lost updates, use the
+current Agent `ETag` in `If-Match` on replacement, patch or deletion. A stale
+revision returns `412`.
 
 **Request body:**
 ```json
@@ -705,13 +750,6 @@ Create or replace an agent definition in the ConfigRegistry.
   "system_prompt": "You are a security expert. Audit code for vulnerabilities.",
   "description": "Audits code for security issues",
   "mode": "subagent",
-  "skills": [
-    {
-      "name": "python-review",
-      "content": "---\nname: python-review\ndescription: Review Python changes\n---\n\n# Python review",
-      "files": {"references/checklist.md": "# Checklist"}
-    }
-  ],
   "memory": ["AGENTS.md"],
   "interrupt_on": {},
   "a2a": {
@@ -728,8 +766,7 @@ Create or replace an agent definition in the ConfigRegistry.
   "excluded_tools": ["glob", "grep", "ls"],
   "blocked_tools": ["execute"],
   "sandbox_profile": "default-lambda",
-  "sandbox_execution_role_arn": "arn:aws:iam::123456789012:role/security-auditor-runtime",
-  "scope": {}
+  "sandbox_execution_role_arn": "arn:aws:iam::123456789012:role/security-auditor-runtime"
 }
 ```
 
@@ -742,12 +779,12 @@ Create or replace an agent definition in the ConfigRegistry.
 | `mode` | `"primary"` \| `"subagent"` \| `"all"` | Whether agent can own sessions, be delegated to, or both |
 | `hidden` | boolean | Hide the agent from `GET /agents` list results |
 | `a2a` | object | A2A exposure and public Agent Card presentation. See the [A2A Builder Guide](a2a.md). |
-| `skills` | list[object] | Complete `{name, content, files}` bundles owned by this Agent revision |
+| `a2a.skills` | list[object] | Public Agent Card capabilities. Mount executable [Skills](extending-agents.md#2-skills-skillmd) in the sandbox workspace. |
 | `memory` | list[string] | Paths to instruction files (e.g. AGENTS.md) |
 | `interrupt_on` | dict | Tool names mapped to `true` for HITL confirmation |
 | `permissions` | list[object] | Deep Agents filesystem permission rules |
-| `response_format` | string | Dotted path to a structured output schema |
-| `provider` | string | Provider type override used with `model` |
+| `response_format` | string or object | Name in `COGNITION_REGISTERED_RESPONSE_FORMATS` or a bounded inline object schema |
+| `provider` | string | Named deployment binding or provider type used with `model` |
 | `model` | string | Model override for this agent's sessions |
 | `temperature` | float | Temperature override |
 | `max_tokens` | int | Max output tokens |
@@ -763,22 +800,25 @@ Create or replace an agent definition in the ConfigRegistry.
 | `mcp` | object | Agent-owned remote MCP server configuration. See [MCP Tool Servers](./extending-agents.md#6-mcp-tool-servers). |
 | `sandbox_profile` | string | Trusted sandbox profile selected for this agent |
 | `sandbox_execution_role_arn` | string | Trusted IAM role ARN assigned to this agent's sandbox runtime |
-| `scope` | dict | Scope restriction; empty `{}` = global |
+| `scope` | dict | Omit this field. Trusted request context selects the scope. |
 
 **Response `201 Created`:** Agent object  
 **Response `422 Unprocessable Entity`:** Validation error
 
 ### `PUT /agents/{name}`
 
-Replace an agent definition entirely.
+Write a full Agent definition using the name in the path. This operation
+shares the create and replace semantics of `POST /agents`.
 
 **Request body:** Same as `POST /agents`  
-**Response `200 OK`:** Updated agent object  
-**Response `404 Not Found`**
+**Response `200 OK`** Updated Agent object
 
 ### `PATCH /agents/{name}`
 
-Partially update an agent definition. Only provided fields are changed.
+Partially update an Agent definition. Omit `sandbox_profile` and
+`sandbox_execution_role_arn` to preserve them. Send an explicit JSON `null`
+to clear either override and resume default resolution. Clearing the
+configuration leaves an existing sandbox running.
 Send an empty list to clear `excluded_tools` or `blocked_tools`. Omit the field to leave the current policy unchanged.
 
 **Request body (all fields optional):**
@@ -829,7 +869,7 @@ Validation rules enforced by Cognition:
 - `base_url` is required for `openai_compatible`
 - `base_url` is rejected for non-`openai_compatible` providers
 - `region` is required for `bedrock`
-- `region` is rejected for non-`bedrock` providers
+- `region` is supported for `bedrock` and `google_vertexai`
 - `role_arn` is rejected for non-`bedrock` providers
 
 ### `GET /models`
@@ -879,7 +919,7 @@ Notes:
 
 List all provider configs from the ConfigRegistry.
 
-Use this endpoint to inspect the effective provider registry before binding sessions by `provider_id`.
+List the providers visible in the request scope, including inherited provider records.
 
 **Response `200 OK`:**
 ```json
@@ -947,21 +987,21 @@ Create a provider config in the ConfigRegistry. Takes effect immediately — no 
 | `base_url` | string | No | Required for `openai_compatible` |
 | `region` | string | No | AWS region for `bedrock` |
 | `role_arn` | string | No | IAM role ARN for Bedrock cross-account access |
-| `scope` | dict | No | Scope restriction; empty `{}` = global |
+| `scope` | dict | No | Omit this field. A supplied scope must match the trusted request scope. |
 
 **Response `201 Created`:** Provider config object  
 **Response `422 Unprocessable Entity`:** Validation error
 
 Preferred usage:
 
-- use the returned `id` as `SessionConfig.provider_id`
-- prefer `provider_id` over model-only session selection
+- Match the returned `id` with its [deployment binding](configuration.md#provider-bindings).
+- Select the binding name and model [on the Agent](deployment.md#step-4-start-the-stack).
 
 Common invalid configs:
 
 - `openai_compatible` without `base_url`
 - `bedrock` without `region`
-- `region` or `role_arn` on non-`bedrock` providers
+- `role_arn` on a provider other than `bedrock`
 - `base_url` on non-`openai_compatible` providers
 
 ### `PATCH /models/providers/{provider_id}`
@@ -993,7 +1033,7 @@ Delete a provider config.
 
 Validate that the configured provider can be resolved and instantiated successfully.
 
-Use this endpoint during onboarding before binding sessions to a new `provider_id`.
+Test connectivity during onboarding, then verify a complete Agent turn.
 
 Test provider connectivity and credentials.
 
@@ -1048,45 +1088,43 @@ Get the current server configuration (infrastructure only). Secrets are redacted
 }
 ```
 
-### `PATCH /config`
+### Scoped defaults
 
-> **Note:** LLM and agent configuration is managed via the ConfigRegistry API (`POST /models/providers`, `PATCH /agents/{name}`, etc.), not `PATCH /config`.
+Use the same trusted scope for reads and writes. Each PATCH merges non-null
+fields with the stored defaults and returns the updated object. Omitted fields
+and JSON `null` leave the stored value unchanged. A capability outside the
+deployment's grants returns `403`.
 
-Update infrastructure configuration at runtime. Changes are persisted to `.cognition/config.yaml`.
+### `GET /config/defaults/provider`
 
-**Allowed paths:** `rate_limit.per_minute`, `rate_limit.burst`, `observability.otel_enabled`, `observability.otel_max_export_bytes`, `observability.otlp_queue_size`, `observability.otlp_export_timeout_ms`, `observability.otlp_metric_export_interval_ms` (proposed), `observability.trace_sample_ratio`, `observability.trace_detail` (proposed), `observability.metrics_enabled`, `observability.metrics_port`, `observability.otel_endpoint`, `observability.log_format`.
+Read the provider, model, maximum output tokens and system prompt settings.
 
-**Request body:**
+### `PATCH /config/defaults/provider`
+
+Update `provider`, `model`, `max_tokens`, `system_prompt_type` or
+`system_prompt_value`. Check the [provider binding](configuration.md#provider-bindings)
+for the selected target first.
+
 ```json
-{
-  "rate_limit": {
-    "per_minute": 120
-  }
-}
+{"provider":"openai","model":"gpt-4o-mini"}
 ```
 
-**Response `200 OK`:**
+### `GET /config/defaults/agent`
+
+Read Agent defaults for memory, subagents, approvals, permissions, response
+format, tool output eviction, context policy and recursion.
+
+### `PATCH /config/defaults/agent`
+
+Update one or more Agent defaults. For example, set the recursion limit
+without replacing the memory configuration.
+
 ```json
-{
-  "updated": true,
-  "changes": {"rate_limit.per_minute": 120},
-  "backup_created": true,
-  "timestamp": "2026-03-02T12:00:00Z"
-}
+{"recursion_limit":50}
 ```
 
-**Response `422 Unprocessable Entity`:** Disallowed field or empty change set.
-
-### `POST /config/rollback`
-
-Roll back to the previous configuration backup.
-
-**Response `200 OK`:**
-```json
-{"rolled_back": true, "timestamp": "2026-03-02T12:00:00Z"}
-```
-
-**Response `404 Not Found`:** No backup exists.
+To change or roll back infrastructure settings, deploy the desired files or
+environment and restart the service. See [runtime configuration changes](configuration.md#runtime-configuration-changes).
 
 ---
 
@@ -1381,13 +1419,13 @@ Get a specific version of an artifact.
 
 ### `GET /capabilities`
 
-Returns the deployment's runtime feature set, package versions, and configuration. Use this to discover available features without parsing error messages.
+Returns the deployment's runtime feature set, installed package versions and configuration. The example shows selected fields for a v0.18.0 deployment. Use this to discover available features without parsing error messages.
 
 **Response `200 OK`:**
 ```json
 {
   "versions": {
-    "cognition": "0.10.0",
+    "cognition": "0.18.0",
     "deepagents": "0.6.3",
     "langgraph": "1.2.0",
     "langchain": "1.3.1",
@@ -1402,6 +1440,8 @@ Returns the deployment's runtime feature set, package versions, and configuratio
     "hitl": true,
     "permissions": true,
     "artifacts": true,
+    "artifact_publication": false,
+    "scoped_artifact_publication_policy": true,
     "context_policy": true,
     "context_controls": true,
     "tool_safety": true,
@@ -1491,7 +1531,7 @@ X-Cognition-Scope-User: alice
       "protocolVersion": "1.0"
     }
   ],
-  "version": "0.12.0-rc.5",
+  "version": "0.18.0",
   "capabilities": {
     "streaming": true,
     "pushNotifications": false,
@@ -1554,6 +1594,12 @@ A2A-Version: 1.0
 X-Cognition-Scope-User: alice
 ```
 
+Send `A2A-Version: 1.0`. Cognition matches major and minor versions, accepts
+numeric patches such as `1.0.1` and replies with `A2A-Version: 1.0`. Unsupported
+or malformed versions return JSON-RPC error `-32009`. An unsupported request
+media type returns `-32005`. Check the envelope even on HTTP `200`.
+Both the named endpoint and its trailing-slash form accept POST directly.
+
 **Request body (JSON-RPC 2.0):**
 ```json
 {
@@ -1602,7 +1648,8 @@ the model run starts.
       "id": "task-abc123",
       "contextId": "context-456",
       "status": {
-        "state": "TASK_STATE_COMPLETED"
+        "state": "TASK_STATE_COMPLETED",
+        "timestamp": "2026-12-14T12:00:00Z"
       },
       "history": [],
       "artifacts": []
@@ -1610,6 +1657,11 @@ the model run starts.
   }
 }
 ```
+
+`status.timestamp` records the UTC time of the task state. A retry of the
+same message and a `GetTask` read report the same timestamp for an unchanged
+state. Read it at `result.task.status.timestamp` on a task-bearing send
+response and `result.status.timestamp` on `GetTask`.
 
 `SendMessage` returns either `result.task` for task-oriented work or
 `result.message` for a direct message response. `SendStreamingMessage` and
@@ -1638,8 +1690,8 @@ create a second task or run and cannot collide across application scopes.
 - `SubscribeToTask` and a new `SendMessage` continuation reject terminal tasks.
 
 Push notifications, gRPC, HTTP+JSON, and authenticated extended cards are not
-advertised. The JSON-RPC 1.0 MUST profile is checked with the official
-[A2A TCK](https://github.com/a2aproject/a2a-tck).
+advertised. The [conformance run](a2a.md#conformance-testing) checks the A2A 1.0
+JSON-RPC MUST profile using the official [A2A TCK](https://github.com/a2aproject/a2a-tck).
 
 ---
 
@@ -1697,7 +1749,7 @@ tokens are durable in SQLite/PostgreSQL and process-local in the memory backend.
 ### Observe MCP readiness
 
 ```http
-GET /agents/{agent_name}/mcp/readiness
+GET /agents/{name}/mcp/readiness
 ```
 
 This exact-scope endpoint reports discovery observations for the Agent's current
@@ -1730,14 +1782,9 @@ X-Cognition-Scope-Tenant: acme
 X-Cognition-Scope-Env: production
 ```
 
-Missing required headers return `403 Forbidden`:
-
-```json
-{
-  "error": "Missing required scope header: x-cognition-scope-user",
-  "code": "PERMISSION_DENIED"
-}
-```
+Missing required headers return `403 Forbidden` with the missing keys and
+expected header names in `detail`. Strip inbound scope headers and derive
+their values from verified identity at trusted ingress.
 
 Sessions are automatically filtered to match the request's exact scope values. A
 resource in one authorized scope cannot be read or mutated from another scope. The
@@ -1750,53 +1797,23 @@ Cognition itself does not define tenants, memberships, roles, or entitlements.
 
 ## Rate Limiting
 
-Requests are throttled using a token bucket algorithm. When the limit is exceeded:
+Session creation, message submission, A2A sends, provider probes and OAuth
+initiation and callback share a token bucket per trusted scope. Unscoped
+installations share one bucket. Configure `COGNITION_RATE_LIMIT_PER_MINUTE`
+(default 60), `COGNITION_RATE_LIMIT_BURST` (10) and
+`COGNITION_RATE_LIMIT_MAX_BUCKETS` (4096). On HTTP `429`, honor the
+`Retry-After` header before retrying.
 
-**Response `429 Too Many Requests`:**
 ```json
-{
-  "error": "Rate limit exceeded",
-  "code": "RATE_LIMITED"
-}
+{"detail":"Rate limit exceeded"}
 ```
-
-The `Retry-After` header indicates when the next request will be accepted.
-
-Configure limits: `COGNITION_RATE_LIMIT_PER_MINUTE` (default: 60) and `COGNITION_RATE_LIMIT_BURST` (default: 10).
 
 ---
 
 ## Error Format
 
-All error responses follow a consistent structure:
-
-```json
-{
-  "error": "Human-readable message",
-  "code": "ERROR_CODE",
-  "details": {}
-}
-```
-
-**Error codes:**
-
-| Code | HTTP Status | Description |
-|---|---|---|
-| `NOT_FOUND` | 404 | Resource not found |
-| `PERMISSION_DENIED` | 403 | Scope header missing or mismatch |
-| `RATE_LIMITED` | 429 | Rate limit exceeded |
-| `VALIDATION_ERROR` | 422 | Request body validation failed |
-| `SESSION_NOT_FOUND` | 404 | Session ID does not exist |
-| `LLM_UNAVAILABLE` | 503 | LLM provider configuration error or provider unreachable |
-| `TOOL_EXECUTION_ERROR` | 500 | Tool raised an exception |
-| `STREAMING_ERROR` | 500 | Error during agent streaming |
-| `ABORTED` | — | Stream aborted via `POST /sessions/{id}/abort` (delivered as SSE `error` event) |
-| `INTERNAL_ERROR` | 500 | Unexpected server error |
-
-### Clearing Agent sandbox overrides
-
-For `PATCH /agents/{name}`, omit `sandbox_profile` and `sandbox_execution_role_arn` to preserve them. Send an explicit JSON `null` for either field to clear that Agent override and resume normal default resolution. Use the current Agent ETag with `If-Match`; unrelated fields remain unchanged. Clearing configuration does not terminate an existing sandbox.
-
-### Release idle sandbox compute
-
-`POST /sessions/{session_id}/sandbox/release` requires the session’s exact configured scope. It preserves session history and returns `{ "status": "complete|pending|untracked|busy" }` (one status value, HTTP200); unknown/foreign sessions return404. `busy` protects persisted active/resumable work or a registered local runtime. `complete` confirms teardown of the backend tracked by this process for this attempt; `pending` retains an unconfirmed handle. `untracked` means this process has no handle, including after restart or on a different replica, and must never be treated as provider absence. A lost successful response can therefore yield `untracked` on retry. This is not workspace-wide teardown evidence or distributed fencing. Builders retain responsibility for current configuration eligibility and provider observation where needed. No session, message or run is deleted or aborted by this operation.
+| Interface | Where to look |
+| --- | --- |
+| Native HTTP request | Check the HTTP status first. Framework errors carry `detail`, which can be a string or a list of validation issues. |
+| Native stream | After the response starts, inspect [error events](#error). Handle an [interrupt](#interrupt) as a request for approval. |
+| A2A JSON-RPC | Check for [a JSON-RPC error](#a2a-protocol) in the envelope, including on successful HTTP transport. |

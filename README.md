@@ -29,6 +29,8 @@ context supplied by your gateway or embedding service. See the
 
 ## Quick start
 
+<!-- --8<-- [start:quickstart] -->
+
 This example uses [uv](https://docs.astral.sh/uv/), Python 3.11 or newer,
 `curl`, `jq`, and an OpenAI API key. Run it in a fresh clone on a trusted
 development machine. The example enables host-local execution and binds the
@@ -75,6 +77,8 @@ curl -fsSN "http://127.0.0.1:8000/sessions/$session_id/messages" \
   -H 'Accept: text/event-stream' \
   -d '{"content":"Say hello in one sentence."}'
 ```
+
+<!-- --8<-- [end:quickstart] -->
 
 For other model providers, see [configuration](docs/guides/configuration.md).
 For shared deployments, see [deployment and operations](docs/architecture/08-deployment-and-operations.md)

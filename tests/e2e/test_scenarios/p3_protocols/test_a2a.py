@@ -1,17 +1,4 @@
-"""Docker Compose e2e tests for the A2A protocol adapter.
-
-These tests target the running Cognition API (usually docker-compose at
-COGNITION_E2E_URL=http://localhost:8000) and use the a2a-sdk client
-to exercise the A2A protocol surface.
-
-Requires:
-  - docker-compose running Cognition
-  - COGNITION_E2E_URL env var (defaults to http://localhost:8000)
-
-The tests create a temporary A2A-exposed agent before running and
-clean it up afterward. No server restart needed — A2A routes use
-catch-all dynamic dispatch.
-"""
+"""Exercise A2A discovery and JSON-RPC through the running Cognition server."""
 
 from __future__ import annotations
 
@@ -25,44 +12,25 @@ from tests.e2e.test_scenarios.conftest import ScenarioTestClient
 _A2A_AGENT_NAME = f"a2a-test-{uuid.uuid4().hex[:8]}"
 
 
-@pytest.fixture(autouse=True, scope="session")
-async def _ensure_a2a_agent():
-    """Create an A2A-exposed agent for testing, clean up after.
-
-    Uses catch-all dynamic dispatch — the agent is immediately available
-    via A2A after creation. No server restart needed.
-    """
-    import os
-
-    import httpx
-
-    base_url = os.environ.get("COGNITION_E2E_URL", "http://localhost:8000").rstrip("/")
-    async with httpx.AsyncClient(base_url=base_url) as client:
-        try:
-            resp = await client.post(
-                "/agents",
-                json={
-                    "name": _A2A_AGENT_NAME,
-                    "system_prompt": "You are a helpful assistant. Reply concisely.",
-                    "description": "A2A test agent",
-                    "mode": "primary",
-                    "a2a": {"exposed": True},
-                },
-                headers={"X-Cognition-Scope-User": "test-user"},
-            )
-        except httpx.HTTPError:
-            pytest.skip(
-                "A2A scenario server is not reachable; set COGNITION_E2E_URL "
-                "or start the docker-compose E2E environment."
-            )
-        assert resp.status_code in (200, 201), f"Failed to create agent: {resp.text}"
-
+@pytest.fixture(autouse=True)
+async def _ensure_a2a_agent(api_client: ScenarioTestClient):
+    """Provision in the same scope used for discovery and requests."""
+    response = await api_client.post(
+        "/agents",
+        json={
+            "name": _A2A_AGENT_NAME,
+            "system_prompt": "You are a helpful assistant. Reply concisely.",
+            "description": "A2A test agent",
+            "mode": "primary",
+            "a2a": {"exposed": True},
+        },
+    )
+    assert response.status_code == 201, response.text
+    try:
         yield
-
-        await client.delete(
-            f"/agents/{_A2A_AGENT_NAME}",
-            headers={"X-Cognition-Scope-User": "test-user"},
-        )
+    finally:
+        deleted = await api_client.delete(f"/agents/{_A2A_AGENT_NAME}")
+        assert deleted.status_code == 204
 
 
 @pytest.mark.e2e

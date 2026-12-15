@@ -1,14 +1,9 @@
-"""Pytest fixtures and utilities for P2 scenario tests.
-
-This module provides shared fixtures and helper functions for all P2 scenario tests.
-"""
+"""Shared fixtures for scenarios against a running Cognition server."""
 
 from __future__ import annotations
 
 import asyncio
 import os
-import re
-import time
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -19,6 +14,7 @@ import pytest_asyncio
 from tests.e2e.conftest import (
     E2E_DEFAULT_AGENT_NAME,
     E2E_READONLY_AGENT_NAME,
+    detect_scope_headers,
     ensure_e2e_agent,
     ensure_e2e_provider,
 )
@@ -67,7 +63,7 @@ def stream_completed(events: list[dict[str, Any]]) -> bool:
 
 
 class ScenarioTestClient:
-    """Test client for P2 scenarios with helper methods."""
+    """HTTP client that provisions Agents in the caller’s test scope."""
 
     def __init__(self, base_url: str = BASE_URL) -> None:
         self.base_url = base_url
@@ -77,14 +73,7 @@ class ScenarioTestClient:
 
     async def check_scoping(self) -> bool:
         """Check if session scoping is enabled."""
-        try:
-            response = await self.client.get(f"{self.base_url}/config")
-            if response.status_code == 200:
-                config = response.json()
-                return config.get("server", {}).get("scoping_enabled", False)
-        except Exception:
-            pass
-        return False
+        return bool(await detect_scope_headers(self.client, self.base_url))
 
     async def check_available(self) -> bool:
         """Return whether the external scenario server is reachable."""
@@ -96,8 +85,7 @@ class ScenarioTestClient:
 
     async def setup_scoping(self) -> None:
         """Setup scoping header if enabled."""
-        if await self.check_scoping():
-            self.scope_header = {"X-Cognition-Scope-User": "test-user"}
+        self.scope_header = await detect_scope_headers(self.client, self.base_url)
 
     async def ensure_test_agents(self) -> None:
         """Provision shared builder-owned Agents used by the scenario suite."""
@@ -161,38 +149,6 @@ class ScenarioTestClient:
         headers = {**self.scope_header, **kwargs.pop("headers", {})}
         return await self.client.delete(f"{self.base_url}{path}", headers=headers, **kwargs)
 
-    async def stream_sse(
-        self, path: str, data: dict[str, Any], max_events: int = 100, timeout: float = 15.0
-    ) -> list[str]:
-        """Stream SSE events from an endpoint."""
-        headers = {
-            **self.scope_header,
-            "Accept": "text/event-stream",
-            "Content-Type": "application/json",
-        }
-
-        events = []
-        try:
-            async with self.client.stream(
-                "POST",
-                f"{self.base_url}{path}",
-                json=data,
-                headers=headers,
-                timeout=httpx.Timeout(timeout),
-            ) as response:
-                async for line in response.aiter_lines():
-                    events.append(line)
-                    if len(events) >= max_events:
-                        break
-        except Exception:
-            pass
-
-        match = re.match(r"^/sessions/([^/]+)/messages$", path)
-        if match:
-            await self.wait_for_session_idle(match.group(1))
-
-        return events
-
     async def wait_for_session_idle(self, session_id: str, timeout: float = 10.0) -> None:
         """Wait until the session is stably ready for another turn."""
         deadline = asyncio.get_running_loop().time() + timeout
@@ -204,7 +160,7 @@ class ScenarioTestClient:
                 return
             observed_idle = is_idle
             if asyncio.get_running_loop().time() >= deadline:
-                return
+                pytest.fail(f"Session {session_id} did not become idle in {timeout}s")
             await asyncio.sleep(0.1)
 
     async def create_session(
@@ -222,27 +178,14 @@ class ScenarioTestClient:
         assert response.status_code == 201, f"Failed to create session: {response.status_code}"
         return response.json()["id"]
 
-    async def send_message(
-        self, session_id: str, content: str, stream: bool = False
-    ) -> httpx.Response | list[str]:
-        """Send a message to a session."""
-        if stream:
-            return await self.stream_sse(f"/sessions/{session_id}/messages", {"content": content})
-        else:
-            await self.wait_for_session_idle(session_id)
-            response = await self.post(
-                f"/sessions/{session_id}/messages",
-                json={"content": content},
-                headers={**self.scope_header, "Accept": "application/json"},
-            )
-            if response.status_code == 409:
-                await self.wait_for_session_idle(session_id)
-                response = await self.post(
-                    f"/sessions/{session_id}/messages",
-                    json={"content": content},
-                    headers={**self.scope_header, "Accept": "application/json"},
-                )
-            return response
+    async def send_message(self, session_id: str, content: str) -> httpx.Response:
+        """Send a single turn after the preceding run has finished."""
+        await self.wait_for_session_idle(session_id)
+        return await self.post(
+            f"/sessions/{session_id}/messages",
+            json={"content": content},
+            headers={"Accept": "application/json"},
+        )
 
     async def get_messages(self, session_id: str, **params) -> list[dict[str, Any]]:
         """Get messages for a session."""
@@ -259,49 +202,20 @@ class ScenarioTestClient:
 async def api_client() -> AsyncGenerator[ScenarioTestClient, None]:
     """Fixture providing a configured API test client."""
     client = ScenarioTestClient()
-    if not await client.check_available():
+    try:
+        if not await client.check_available():
+            pytest.skip(
+                "Scenario E2E server is not reachable. Set COGNITION_E2E_URL or "
+                "start the local E2E environment."
+            )
+        await client.setup_scoping()
+        await client.ensure_test_agents()
+        yield client
+    finally:
         await client.close()
-        pytest.skip(
-            "Scenario E2E server is not reachable; set COGNITION_E2E_URL or "
-            "start the docker-compose E2E environment."
-        )
-    await client.setup_scoping()
-    await client.ensure_test_agents()
-    yield client
-    await client.close()
 
 
 @pytest_asyncio.fixture
 async def session(api_client: ScenarioTestClient) -> str:
     """Fixture providing a new session ID."""
     return await api_client.create_session("Test Session")
-
-
-class TestTimer:
-    """Simple timer for performance testing."""
-
-    def __init__(self) -> None:
-        self.start_time: float = 0.0
-        self.end_time: float = 0.0
-
-    def start(self) -> None:
-        """Start the timer."""
-        self.start_time = time.time()
-
-    def stop(self) -> float:
-        """Stop the timer and return duration in milliseconds."""
-        self.end_time = time.time()
-        return (self.end_time - self.start_time) * 1000
-
-    @property
-    def duration_ms(self) -> float:
-        """Get duration in milliseconds."""
-        if self.end_time > 0:
-            return (self.end_time - self.start_time) * 1000
-        return (time.time() - self.start_time) * 1000
-
-
-@pytest.fixture
-def timer() -> TestTimer:
-    """Fixture providing a performance timer."""
-    return TestTimer()

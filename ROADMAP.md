@@ -1,5 +1,16 @@
 # Cognition Roadmap
 
+## Test collection and contract coverage
+
+Layers 1–7, test infrastructure. Reproduce the collection regression on
+`08364c7` with `uv run --locked --all-extras pytest --collect-only -q`.
+The stale provider scenarios used unregistered markers. CI now checks
+collection across the configured suites. Provider selection, admission,
+durable history, workspace confinement and stream replay have direct
+assertions. Early disconnect can still leave a native run active and block
+the next turn. See the [scenario guide](tests/e2e/test_scenarios/README.md)
+for reproduction and environment requirements.
+
 ## Outbound A2A task lifecycle
 
 Layers 2, 4 and 6, large effort. The 0.18 candidate uses the existing task,

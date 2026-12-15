@@ -49,27 +49,19 @@ class TestAsyncSubagentConfig:
             assert agent["async_subagents"] == [spec]
             assert "headers" not in agent["async_subagents"][0]
 
-            update_response = await api_client.patch(
-                f"/agents/{agent_name}",
-                json={
-                    "async_subagents": [
-                        {
-                            "name": "builder",
-                            "description": "Runs background build tasks",
-                            "graph_id": "build_graph",
-                        }
-                    ]
-                },
+            unbound = {**spec, "graph_id": f"unbound-{uuid.uuid4().hex}"}
+            denied = await api_client.patch(
+                f"/agents/{agent_name}", json={"async_subagents": [unbound]}
             )
-            assert update_response.status_code == 200, update_response.text
-            updated = update_response.json()
-            assert updated["async_subagents"] == [
-                {
-                    "name": "builder",
-                    "description": "Runs background build tasks",
-                    "graph_id": "build_graph",
-                    "url": None,
-                }
-            ]
+            assert denied.status_code == 403
+            unchanged = await api_client.get(f"/agents/{agent_name}")
+            assert unchanged.json()["async_subagents"] == [spec]
+
+            revised = {**spec, "description": "Research technical topics"}
+            updated = await api_client.patch(
+                f"/agents/{agent_name}", json={"async_subagents": [revised]}
+            )
+            assert updated.status_code == 200, updated.text
+            assert updated.json()["async_subagents"] == [revised]
         finally:
             await api_client.delete(f"/agents/{agent_name}")

@@ -213,17 +213,12 @@ abstraction:
 
 #### CognitionLocalSandboxBackend
 
-Commands execute in the local process under the server's user.
-
-- Command parsing with `shlex.split()` + `subprocess` with `shell=False` — no shell injection possible
-- Protected paths list (`.cognition/` by default): write operations that target protected paths are blocked before execution
-- File operations operate directly on the host filesystem
-- No process isolation from the Cognition server process
-
-Best for: local development, trusted codebases, CI pipelines.
+Local commands and file operations use the server's host permissions. Enable
+this backend only for trusted development in an isolated workspace.
 
 ```env
 COGNITION_SANDBOX_BACKEND=local
+COGNITION_ALLOW_UNSAFE_LOCAL_EXECUTION=true
 ```
 
 #### CognitionDockerSandboxBackend
@@ -244,7 +239,6 @@ COGNITION_DOCKER_IMAGE=cognition-sandbox:latest
 COGNITION_DOCKER_NETWORK=none
 COGNITION_DOCKER_MEMORY_LIMIT=512m
 COGNITION_DOCKER_CPU_LIMIT=1.0
-COGNITION_DOCKER_TIMEOUT=300
 ```
 
 #### CognitionKubernetesSandboxBackend
