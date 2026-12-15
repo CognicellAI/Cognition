@@ -32,7 +32,6 @@ from a2a.types import (
 from a2a.types import (
     TaskStatus as A2ATaskStatus,
 )
-from google.protobuf.timestamp_pb2 import Timestamp  # type: ignore[import-untyped]
 
 from server.app.agent.task_runtime import AgentTaskRuntime, GetTask, ListTasks
 from server.app.exceptions import ArtifactContentNotFoundError
@@ -291,8 +290,7 @@ class CognitionTaskStore(TaskStore):
                 )
             )
 
-        status = A2ATaskStatus(state=_TASK_STATUS_TO_A2A[task.status])
-        status.timestamp.CopyFrom(_timestamp(task.updated_at))
+        status = project_task_status(task)
         if task.status_reason:
             status_message = new_text_message(
                 task.status_reason,
@@ -378,10 +376,11 @@ def _parse_datetime(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone()
 
 
-def _timestamp(value: str) -> Timestamp:
-    timestamp = Timestamp()
-    timestamp.FromDatetime(_parse_datetime(value))
-    return timestamp
+def project_task_status(task: RuntimeTask) -> A2ATaskStatus:
+    """Use the persisted transition time for both live updates and later reads."""
+    status = A2ATaskStatus(state=_TASK_STATUS_TO_A2A[task.status])
+    status.timestamp.FromDatetime(_parse_datetime(task.updated_at))
+    return status
 
 
 def _project_artifact_part(part: dict[str, Any]) -> Part:

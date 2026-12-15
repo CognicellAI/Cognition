@@ -19,6 +19,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A2A sends and streaming status updates now include the same UTC status timestamp returned by `GetTask` for that transition.
 - Direct and gateway A2A clients now send JSON-RPC requests as `application/json`, so Cognition peers can accept them.
 - A2A 1.0 endpoints reject unsupported major or minor versions before starting a task. Numeric patch versions such as `1.0.1` remain compatible.
 - The [official A2A TCK](https://github.com/a2aproject/a2a-tck/pull/276) now recognizes the required unsupported-media error. Release reports list manual and untested requirements separately. The updated automated score includes untested requirements, so scores from older releases use a different denominator.

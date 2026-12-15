@@ -409,6 +409,10 @@ async def test_send_get_list_and_idempotency_use_durable_runtime(
             },
         )
         assert fetched.json()["result"]["id"] == task["id"]
+        timestamp = task["status"]["timestamp"]
+        assert timestamp.endswith("Z")
+        assert repeated.json()["result"]["task"]["status"]["timestamp"] == timestamp
+        assert fetched.json()["result"]["status"]["timestamp"] == timestamp
 
         listed = await client.post(
             "/a2a/researcher",
@@ -1003,11 +1007,17 @@ async def test_send_streaming_uses_1_0_wrappers_and_terminal_subscribe_is_reject
         assert all("result" in event for event in events)
         task_events = [event["result"]["task"] for event in events if "task" in event["result"]]
         task_id = task_events[0]["id"]
-        assert any(
-            event["result"].get("statusUpdate", {}).get("status", {}).get("state")
-            == "TASK_STATE_COMPLETED"
+        completed = next(
+            event["result"]["statusUpdate"]["status"]
             for event in events
+            if event["result"].get("statusUpdate", {}).get("status", {}).get("state")
+            == "TASK_STATE_COMPLETED"
         )
+        fetched = await client.post(
+            "/a2a/researcher",
+            json={"jsonrpc": "2.0", "id": "read", "method": "GetTask", "params": {"id": task_id}},
+        )
+        assert completed["timestamp"] == fetched.json()["result"]["status"]["timestamp"]
 
         subscribe = await client.post(
             "/a2a/researcher",
@@ -1483,6 +1493,7 @@ async def test_input_required_continues_same_task_with_new_attempt_and_can_cance
         )
         task = interrupted.json()["result"]["task"]
         assert task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+        assert task["status"]["timestamp"].endswith("Z")
 
         followup = _send_request("tck-complete-task-followup")
         followup["params"]["message"].update({"taskId": task["id"], "contextId": task["contextId"]})
