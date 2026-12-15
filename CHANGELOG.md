@@ -9,6 +9,30 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-14
+
+### Added
+
+- Agents can [delegate work to a peer](docs/guides/a2a.md#delegate-a-task-to-a-peer) when the operator enables `COGNITION_OUTBOUND_A2A_ENABLED` and the Agent, caller and tool permissions allow it. Outbound invocation is disabled by default.
+- Cognition distinguishes peer approval, requests for input, ongoing work and uncertain delivery. A continuation uses the original task and peer. Replaying the same operation recovers its result. Changed requests are rejected. Task and session cleanup remove owned peer records.
+- A deployment can install middleware to discover a bound peer’s authenticated extended Agent Card. Existing send-only transports remain compatible. See the [outbound peer discovery guide](docs/guides/a2a.md#authenticated-outbound-peer-discovery).
+
+### Fixed
+
+- A2A sends and streaming status updates now include the same UTC status timestamp returned by `GetTask` for that transition.
+- Direct and gateway A2A clients now send JSON-RPC requests as `application/json`, so Cognition peers can accept them.
+- A2A 1.0 endpoints reject unsupported major or minor versions before starting a task. Numeric patch versions such as `1.0.1` remain compatible.
+- The [official A2A TCK](https://github.com/a2aproject/a2a-tck/pull/276) now recognizes the required unsupported-media error. Release reports list manual and untested requirements separately. The updated automated score includes untested requirements, so scores from older releases use a different denominator.
+- Cognition finishes writing the checkpoint before announcing an approval interrupt, so clients can resume as soon as they receive it.
+- Concurrent first-use SQLite sessions now share the checkpoint and Store connections safely.
+- Lambda MicroVM teardown now completes when AWS explicitly identifies the tracked VM as missing. A permission error or a response naming a different VM still records a failed teardown.
+- Lambda MicroVMs can keep the native shell-backed file tools when all installed middleware declares compatibility and Agent and child policies permit them.
+
+### Upgrade notes
+
+- Before starting 0.18.0 against an existing PostgreSQL database, run `cognition db upgrade` with the target version. Revision 013 is required even when outbound A2A is disabled. Standalone SQLite upgrades on initialization. Reconcile pending revision 012 calls before upgrading because their task owners cannot be inferred. See the [deployment guide](docs/guides/deployment.md).
+- Embedded peer calls require stable task and session IDs. Gateway users must configure A2A credentials explicitly. A caller-supplied flag cannot authorize a resend.
+
 ## [0.17.3] — 2026-11-30
 
 ### Fixed
