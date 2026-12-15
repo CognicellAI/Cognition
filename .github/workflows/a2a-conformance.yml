@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       suite:
-        description: "Official TCK suite: must for PRs, full for releases"
+        description: "Use must for ordinary PRs and full for release candidates and releases"
         required: true
         type: string
       artifact-name:
@@ -13,7 +13,7 @@ on:
         type: string
 
 env:
-  A2A_TCK_REVISION: 5996b79f9cefa6fc390980e383e358a66fb9e49e
+  A2A_TCK_REVISION: 5e6f37c2d38eb3d7684686243c34d365c83df49b
 
 jobs:
   conformance:
@@ -30,7 +30,7 @@ jobs:
           enable-cache: true
 
       - name: Install Cognition
-        run: uv sync --locked --all-extras --dev
+        run: uv sync --locked --all-extras --dev --python 3.12
 
       - name: Check out unchanged official A2A TCK
         uses: actions/checkout@v7.0.1
@@ -40,15 +40,16 @@ jobs:
           path: .a2a-tck
 
       - name: Install official A2A TCK
-        run: uv sync --project .a2a-tck
+        working-directory: .a2a-tck
+        run: uv sync --locked --python 3.15
 
       - name: Start deterministic Cognition fixture
         run: |
-          nohup uv run uvicorn tests.support.a2a_tck_sut:create_app \
+          nohup .venv/bin/python -m uvicorn tests.support.a2a_tck_sut:create_app \
             --factory --host 127.0.0.1 --port 9999 \
             > /tmp/cognition-a2a-tck.log 2>&1 &
           echo $! > /tmp/cognition-a2a-tck.pid
-          for attempt in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl --fail --silent \
               http://127.0.0.1:9999/.well-known/agent-card.json > /dev/null; then
               exit 0
@@ -62,17 +63,13 @@ jobs:
         id: tck
         working-directory: .a2a-tck
         run: |
-          set +e
+          args=(run_tck.py --sut-host http://127.0.0.1:9999)
           if test "${{ inputs.suite }}" = "must"; then
-            uv run python run_tck.py \
-              --sut-host http://127.0.0.1:9999 --level must
-            status=$?
-          else
-            uv run python run_tck.py \
-              --sut-host http://127.0.0.1:9999
-            status=$?
+            args+=(--level must)
           fi
-          set -e
+          echo "command=.venv/bin/python ${args[*]}" >> "$GITHUB_OUTPUT"
+          status=0
+          .venv/bin/python "${args[@]}" || status=$?
           echo "$status" > /tmp/a2a-tck-exit-code
 
       - name: Stop deterministic Cognition fixture
@@ -85,24 +82,20 @@ jobs:
       - name: Build permanent conformance evidence
         if: always()
         run: |
-          version="$(uv run python -c 'from server.version import VERSION; print(VERSION)')"
+          version="$(.venv/bin/python -c 'from server.version import VERSION; print(VERSION)')"
           status="$(cat /tmp/a2a-tck-exit-code 2>/dev/null || echo 2)"
-          if test "${{ inputs.suite }}" = "must"; then
-            command="uv run python run_tck.py --sut-host http://127.0.0.1:9999 --level must"
-          else
-            command="uv run python run_tck.py --sut-host http://127.0.0.1:9999"
-          fi
           set +e
-          uv run python scripts/a2a_tck_evidence.py \
+          .venv/bin/python scripts/a2a_tck_evidence.py \
             --reports-dir .a2a-tck/reports \
             --fixture-log /tmp/cognition-a2a-tck.log \
             --output-dir a2a-tck-evidence \
             --cognition-version "$version" \
             --cognition-sha "${{ github.sha }}" \
             --tck-sha "${{ env.A2A_TCK_REVISION }}" \
-            --command "$command" \
+            --command "${{ steps.tck.outputs.command }}" \
             --suite "${{ inputs.suite }}" \
             --workflow-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
             --tck-exit-code "$status"
           evidence_status=$?
           set -e
@@ -128,12 +121,10 @@ jobs:
         if: always()
         run: |
           result="$(cat /tmp/a2a-conformance-exit-code 2>/dev/null || echo 2)"
-          if test "$result" = "0"; then
-            echo "### A2A v1 compatibility: no applicable MUST gaps" >> "$GITHUB_STEP_SUMMARY"
-          elif test "$result" = "1"; then
-            echo "### A2A v1 compatibility: gaps reported (advisory)" >> "$GITHUB_STEP_SUMMARY"
+          if test "$result" = "1"; then
+            echo "### A2A v1 compatibility gaps reported" >> "$GITHUB_STEP_SUMMARY"
             echo "Review the uploaded evidence archive before release." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "A2A evidence generation failed; no valid compatibility report was produced."
+          elif test "$result" != "0"; then
+            echo "A2A evidence generation failed."
             exit "$result"
           fi

@@ -67,7 +67,7 @@ jobs:
   a2a-conformance:
     uses: ./.github/workflows/a2a-conformance.yml
     with:
-      suite: ${{ github.event_name == 'release' && 'full' || 'must' }}
+      suite: ${{ (github.event_name == 'release' || startsWith(github.head_ref, 'release/')) && 'full' || 'must' }}
       artifact-name: a2a-v1-tck-${{ github.sha }}
 
   publish-a2a-conformance-evidence:
