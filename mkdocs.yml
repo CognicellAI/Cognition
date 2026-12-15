@@ -9,7 +9,6 @@ site_dir: site/docs
 strict: true
 exclude_docs: |
   README.md
-  learn/**
 
 theme:
   name: material
@@ -46,7 +45,8 @@ markdown_extensions:
   - pymdownx.highlight:
       anchor_linenums: true
   - pymdownx.inlinehilite
-  - pymdownx.snippets
+  - pymdownx.snippets:
+      check_paths: true
   - pymdownx.superfences:
       custom_fences:
         - name: mermaid
@@ -83,12 +83,20 @@ nav:
           - ADR-0004 MCP Transport Authentication: architecture/decisions/0004-mcp-transport-authentication-and-builder-authorization.md
           - ADR-0005 Durable State Placement: architecture/decisions/0005-durable-state-placement-and-backend-composition.md
           - ADR-0006 Runtime Admission: architecture/decisions/0006-runtime-admission-and-execution-ownership.md
-      - Historical Proposals: proposals/index.md
+      - A2A Validation Record: architecture/a2a-deliverability-validation.md
+      - Proposals: proposals/index.md
       - Runtime Config Trust & Egress Hardening: proposals/runtime-config-trust-and-egress-hardening.md
       - Subagent & Sandbox Boundary Hardening: proposals/subagent-and-sandbox-boundary-hardening.md
       - Unified Persistence & Transactional Lifecycle: proposals/unified-persistence-and-transactional-lifecycle.md
       - Multi-Replica Coordination & Rate Limiting: proposals/multi-replica-coordination-and-rate-limiting.md
       - Layer Boundaries & Legacy Surface Pruning: proposals/layer-boundaries-and-legacy-surface-pruning.md
+      - Prior Proposals and Research:
+          - Curated OpenTelemetry Tracing: proposals/curated-opentelemetry-tracing.md
+          - Sandboxed Skill Registry: proposals/sandboxed-skill-registry.md
+          - Deep Agents Skills and Storage: proposals/v0.14.0-deep-agents-skills-mcp-storage.md
+          - MCP Runtime Contract: proposals/v0.14.0-mcp-runtime-contract.md
+          - Optional A2UI Extension: proposals/optional-a2ui-v1-a2a-extension.md
+          - A2UI Research: research/a2ui-v1-cognition-support.md
   - Concepts:
       - Sessions & Messages: concepts/sessions-and-messages.md
       - Agent Runtime: concepts/agent-runtime.md

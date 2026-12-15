@@ -29,6 +29,11 @@ Task state is derived from durable runtime state. Interrupted work can surface a
 continue an eligible interrupted task. Terminal tasks reject ambiguous
 continuation.
 
+The task's `status.timestamp` is the UTC timestamp of its persisted status.
+A retry or read of an unchanged task preserves that time. Use
+`result.task.status` for a task returned by `SendMessage` and `result.status`
+for a `GetTask` response.
+
 ## Streaming
 
 `SendStreamingMessage` streams ordered A2A task, status, message, and artifact
@@ -36,8 +41,10 @@ updates over the JSON-RPC binding. `SubscribeToTask` replays the durable task
 projection and continues with new events, allowing a client to reconnect without
 depending on process-local buffers.
 
-Streaming does not weaken scope checks: subscriptions resolve the task using the
-same agent and exact effective scope as every other operation.
+Each SSE `data` value carries a JSON-RPC response envelope. Read its
+`result` or `error` field. The [native message API](../../guides/api-reference.md#sse-event-types)
+uses named events such as `token` and `done` instead. Subscriptions resolve
+the task using the same Agent and exact scope as every other operation.
 
 ## Cancellation
 
