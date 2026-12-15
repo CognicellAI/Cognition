@@ -19,6 +19,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The [official A2A TCK](https://github.com/a2aproject/a2a-tck/pull/276) now recognizes the required unsupported-media error. Release reports list manual and untested requirements separately. The updated automated score includes untested requirements, so scores from older releases use a different denominator.
 - Cognition finishes writing the checkpoint before announcing an approval interrupt, so clients can resume as soon as they receive it.
 - Concurrent first-use SQLite sessions now share the checkpoint and Store connections safely.
 - Lambda MicroVM teardown now completes when AWS explicitly identifies the tracked VM as missing. A permission error or a response naming a different VM still records a failed teardown.
