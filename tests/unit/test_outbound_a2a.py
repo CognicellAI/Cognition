@@ -852,6 +852,8 @@ async def test_extended_card_binds_exact_request_bytes_and_matches_reply(gateway
         rpc = json.loads(raw)
         requests.append(raw)
         assert rpc["method"] == "GetExtendedAgentCard"
+        assert request.headers["content-type"] == "application/json"
+        assert request.headers["a2a-version"] == "1.0"
         assert request.url.host == ("gateway.test" if gateway else "peer.test")
         if gateway:
             assert request.headers["x-outbound-target-did"] == "did:example:peer"

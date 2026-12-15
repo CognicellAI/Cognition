@@ -223,7 +223,7 @@ class HttpA2aTransport(_PeerCardTransport):
         effective_scope: dict[str, str] | None,
     ) -> dict[str, Any]:
         headers = {
-            "Content-Type": "application/a2a+json",
+            "Content-Type": "application/json",
             "A2A-Version": "1.0",
         }
         if self._header_provider is not None:
@@ -325,7 +325,7 @@ class AgentgatewayOutboundA2aTransport(_PeerCardTransport):
         effective_scope: dict[str, str] | None,
     ) -> dict[str, Any]:
         headers: dict[str, str] = {
-            "Content-Type": "application/a2a+json",
+            "Content-Type": "application/json",
             "A2A-Version": "1.0",
             "x-outbound-target-url": target.url,
         }

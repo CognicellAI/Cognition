@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
@@ -52,6 +53,7 @@ from a2a.utils.errors import (
     TaskNotCancelableError,
     TaskNotFoundError,
     UnsupportedOperationError,
+    VersionNotSupportedError,
 )
 from fastapi import FastAPI
 from google.protobuf.json_format import (  # type: ignore[import-untyped]
@@ -91,6 +93,7 @@ from server.app.protocols.a2a.task_store import (
 from server.app.rate_limiter import RateLimitConfig, RateLimiter, budget_key
 
 CURRENT_A2A_VERSION = "1.0"
+_SUPPORTED_VERSION = re.compile(rf"{re.escape(CURRENT_A2A_VERSION)}(?:\.[0-9]+)?")
 
 if TYPE_CHECKING:
     from server.app.llm.deep_agent_service import SessionAgentManager
@@ -819,6 +822,17 @@ async def mount_a2a_routes(
             return JSONResponse(
                 {"error": "Agent not found"},
                 status_code=404,
+            )
+
+        # The SDK checks only the major version. This interface supports 1.0
+        # semantics, with an optional patch number ignored during negotiation.
+        if not _SUPPORTED_VERSION.fullmatch(request.headers.get("a2a-version", "")):
+            rpc_id = payload.get("id")
+            return JSONResponse(
+                build_error_response(
+                    rpc_id if isinstance(rpc_id, str | int) else None, VersionNotSupportedError()
+                ),
+                headers={"a2a-version": CURRENT_A2A_VERSION},
             )
 
         await retention.maybe_cleanup(agent.name, scope or {})
