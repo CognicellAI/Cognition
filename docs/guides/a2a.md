@@ -215,11 +215,18 @@ not patched. Transport selection is driven by the deterministic fixture's Agent
 Card, as recommended by the TCK, instead of forcing a transport on the command
 line.
 
-Pull requests run the applicable `MUST` suite. Pre-release and release
-workflows run the full suite. These results are non-blocking
-compatibility disclosures: reports show users where Cognition aligns or
-diverges, while TCK findings do not prevent a release. Failure to produce a
-valid report remains a CI failure.
+CI runs the `MUST` suite on ordinary pull requests and the full suite on
+PRs from `release/*`, pre-release checks and releases. The fixture uses
+Cognition's Python 3.12 environment. The official TCK runs in a separate
+Python 3.15 environment with its upstream lockfile. This change leaves
+Cognition's supported runtime versions unchanged.
+
+The GitHub summary and the release archive separate passed, failed, skipped,
+untested and manual requirements. The TCK counts untested requirements in
+the automated score and excludes skipped and manual checks. A successful run
+can therefore score below 100%. Compare scores only for the same suite and
+scoring rules. Review the listed manual checks against the target deployment.
+Compatibility findings are advisory. Missing or invalid evidence fails CI.
 
 Each failed requirement receives a Cognition assessment in the manifest and
 explanation. A finding is classified as an upstream harness defect only for an

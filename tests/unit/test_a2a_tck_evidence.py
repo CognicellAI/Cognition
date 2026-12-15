@@ -59,6 +59,7 @@ def _build(
     must_status: str = "PASS",
     should_status: str = "PASS",
     tck_exit_code: int = 0,
+    tck_sha: str = "tck-sha",
 ) -> tuple[Path, Path, bool]:
     reports = _write_reports(
         tmp_path,
@@ -68,8 +69,7 @@ def _build(
     )
     log = tmp_path / "fixture.log"
     log.write_text(
-        "Authorization: Bearer secret-token\n"
-        "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature\n",
+        "Authorization: Bearer secret-token\njwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature\n",
         encoding="utf-8",
     )
     return build_evidence(
@@ -78,7 +78,7 @@ def _build(
         output_dir=tmp_path / "evidence",
         cognition_version="0.13.0",
         cognition_sha="cognition-sha",
-        tck_sha="tck-sha",
+        tck_sha=tck_sha,
         command="run_tck.py --level must",
         suite="must",
         workflow_url="https://github.example/run/1",
@@ -114,9 +114,83 @@ def test_builds_versioned_bundle_manifest_explanation_and_checksum(tmp_path: Pat
     assert manifest["conformancePassed"] is True
     assert "Production agents" in explanation
     assert "v0.13.1" not in explanation
-    assert "PASS — all applicable MUST requirements passed" in explanation
+    assert "All executed MUST checks passed" in explanation
+    assert manifest["manualVerificationRequired"] == []
     assert "secret-token" not in log
     assert "eyJhbGci" not in log
+
+
+def test_manual_and_untested_requirements_remain_visible(tmp_path: Path) -> None:
+    reports = _write_reports(tmp_path, must_requirement="CORE-SEND-003")
+    report = reports / "compatibility.json"
+    data = json.loads(report.read_text())
+    data["summary"].update(
+        {
+            "score_scope": "automated",
+            "manual_verification_required": ["CARD-SIGN-001", "AUTH-TLS-001"],
+            "must_compatibility": "50.0%",
+        }
+    )
+    data["per_requirement"]["CORE-SEND-003"]["transports"] = {"jsonrpc": "PASS"}
+    data["per_requirement"].update(
+        {
+            "CARD-SIGN-001": {"level": "SHOULD", "status": "MANUAL"},
+            "AUTH-TLS-001": {"level": "MUST", "status": "MANUAL"},
+            "VER-SERVER-001": {"level": "MUST", "status": "NOT TESTED"},
+        }
+    )
+    report.write_text(json.dumps(data))
+    summary = tmp_path / "step.md"
+    archive, _, passed = build_evidence(
+        reports_dir=reports,
+        fixture_log=tmp_path / "missing.log",
+        output_dir=tmp_path / "evidence",
+        cognition_version="0.18.0",
+        cognition_sha="test",
+        tck_sha="5e6f37c2d38eb3d7684686243c34d365c83df49b",
+        command="run_tck.py",
+        suite="full",
+        workflow_url="",
+        tck_exit_code=0,
+        summary_file=summary,
+    )
+    assert passed
+    with zipfile.ZipFile(archive) as bundle:
+        manifest = json.loads(bundle.read("manifest.json"))
+        explanation = bundle.read("COGNITION-EXPLANATION.md").decode()
+        assert bundle.read("compatibility.json") == report.read_bytes()
+    assert manifest["manualVerificationRequired"] == ["AUTH-TLS-001", "CARD-SIGN-001"]
+    assert manifest["findingAssessments"] == {}
+    assert manifest["requirementCounts"]["MUST"] == {"PASS": 1, "NOT TESTED": 1, "MANUAL": 1}
+    for text in (explanation, summary.read_text()):
+        assert "| Level | PASS | FAIL | SKIPPED | NOT TESTED | MANUAL |" in text
+        assert "| MUST | 1 | 0 | 0 | 1 | 1 |" in text
+        assert "| SHOULD | 1 | 0 | 0 | 0 | 1 |" in text
+        assert "50.0%" in text
+        assert "JSON-RPC reported `PASS` for unsupported media (`CORE-SEND-003`)" in text
+        assert "AUTH-TLS-001" in text and "CARD-SIGN-001" in text
+        assert "VER-SERVER-001" in text
+        assert "untested requirements" in text
+        assert "All executed MUST checks passed" in text
+
+
+def test_zero_executed_must_checks_cannot_produce_a_pass(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no executed MUST"):
+        _build(tmp_path, must_status="NOT TESTED")
+
+
+def test_core_send_003_regression_on_corrected_tck_requires_review(tmp_path: Path) -> None:
+    archive, _, passed = _build(
+        tmp_path,
+        must_requirement="CORE-SEND-003",
+        must_status="FAIL",
+        tck_sha="5e6f37c2d38eb3d7684686243c34d365c83df49b",
+    )
+    assert not passed
+    with zipfile.ZipFile(archive) as bundle:
+        manifest = json.loads(bundle.read("manifest.json"))
+    finding = manifest["findingAssessments"]["CORE-SEND-003"]
+    assert finding["classification"] == "unassessed-finding"
 
 
 def test_must_or_process_failure_is_reported_as_nonconformant(tmp_path: Path) -> None:
@@ -155,9 +229,7 @@ def test_known_core_send_003_tck_defect_is_explained_not_waived(tmp_path: Path) 
         explanation = bundle.read("COGNITION-EXPLANATION.md").decode()
     assessment = manifest["findingAssessments"]["CORE-SEND-003"]
     assert assessment["classification"] == "upstream-tck-defect"
-    assert assessment["fixability"] == (
-        "not fixable in Cognition without violating A2A v1"
-    )
+    assert assessment["fixability"] == ("not fixable in Cognition without violating A2A v1")
     assert "a2aproject/a2a-tck/issues/202" in explanation
 
 

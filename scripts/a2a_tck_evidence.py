@@ -40,6 +40,7 @@ def build_evidence(
     workflow_url: str,
     tck_exit_code: int,
     generated_at: str | None = None,
+    summary_file: Path | None = None,
 ) -> tuple[Path, Path, bool]:
     """Create evidence and return its archive, checksum, and conformance result."""
     compatibility_path = reports_dir / "compatibility.json"
@@ -57,6 +58,8 @@ def build_evidence(
 
     requirements = _requirements(compatibility)
     counts = _requirement_counts(requirements)
+    if not any(counts.get("MUST", {}).get(status) for status in ("PASS", "FAIL")):
+        raise ValueError("A2A TCK report contains no executed MUST requirements")
     finding_assessments = _assess_failed_findings(requirements, tck_sha=tck_sha)
     must_failures = sorted(
         requirement_id
@@ -65,7 +68,9 @@ def build_evidence(
     )
     conformance_passed = tck_exit_code == 0 and not must_failures
     timestamp = generated_at or datetime.now(UTC).isoformat()
-    version_label = cognition_version if cognition_version.startswith("v") else f"v{cognition_version}"
+    version_label = (
+        cognition_version if cognition_version.startswith("v") else f"v{cognition_version}"
+    )
     asset_stem = f"cognition-{version_label}-a2a-v1-tck"
     bundle_dir = output_dir / asset_stem
     if bundle_dir.exists():
@@ -97,6 +102,9 @@ def build_evidence(
         "reportingPolicy": "Non-blocking compatibility disclosure",
         "conformancePassed": conformance_passed,
         "mustFailures": must_failures,
+        "manualVerificationRequired": sorted(
+            key for key, result in requirements.items() if result.get("status") == "MANUAL"
+        ),
         "findingAssessments": finding_assessments,
         "requirementCounts": counts,
     }
@@ -124,6 +132,9 @@ def build_evidence(
         f"{_sha256(archive)}  {archive.name}\n",
         encoding="utf-8",
     )
+    if summary_file is not None:
+        with summary_file.open("a", encoding="utf-8") as stream:
+            stream.write(_coverage_summary(compatibility, manifest, requirements))
     return archive, checksum, conformance_passed
 
 
@@ -133,16 +144,76 @@ def redact_sensitive_text(value: str) -> str:
     return _JWT_PATTERN.sub("<redacted-jwt>", redacted)
 
 
+def _coverage_summary(
+    compatibility: dict[str, Any],
+    manifest: dict[str, Any],
+    requirements: dict[str, dict[str, Any]],
+) -> str:
+    """Use the same upstream scores and outstanding checks in CI and the archive."""
+    summary = compatibility.get("summary", {})
+    summary = summary if isinstance(summary, dict) else {}
+    lines = [
+        f"## A2A v1 compatibility for the `{manifest['suite']}` suite",
+        "",
+        (
+            "All executed MUST checks passed and the TCK process completed."
+            if manifest["conformancePassed"]
+            else "Review the failed checks and TCK exit status before release."
+        ),
+        "",
+        "| Level | PASS | FAIL | SKIPPED | NOT TESTED | MANUAL |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for level in ("MUST", "SHOULD", "MAY"):
+        counts = manifest["requirementCounts"].get(level, {})
+        values = [
+            str(counts.get(s, 0)) for s in ("PASS", "FAIL", "SKIPPED", "NOT TESTED", "MANUAL")
+        ]
+        lines.append(f"| {level} | " + " | ".join(values) + " |")
+
+    lines.extend(
+        [
+            "",
+            f"The TCK reports **{summary.get('overall_compatibility', 'unknown')}** overall, "
+            f"{summary.get('must_compatibility', 'unknown')} for MUST, "
+            f"{summary.get('should_compatibility', 'unknown')} for SHOULD and "
+            f"{summary.get('may_compatibility', 'unknown')} for MAY.",
+        ]
+    )
+    if summary.get("score_scope") == "automated":
+        lines.append(
+            "The automated score includes untested requirements in its denominator. "
+            "It excludes skipped checks and requirements awaiting manual verification."
+        )
+    if manifest["suite"] == "must":
+        lines.append("Use the full suite to assess coverage across all requirement levels.")
+
+    media = requirements.get("CORE-SEND-003", {}).get("transports", {})
+    if isinstance(media, dict) and "jsonrpc" in media:
+        lines.extend(
+            [
+                "",
+                f"JSON-RPC reported `{media['jsonrpc']}` for unsupported media (`CORE-SEND-003`).",
+            ]
+        )
+
+    untested = sorted(k for k, v in requirements.items() if v.get("status") == "NOT TESTED")
+    for title, ids in (
+        ("Pending manual verification", manifest["manualVerificationRequired"]),
+        ("Untested requirements", untested),
+    ):
+        if ids:
+            lines.extend(["", f"### {title}", "", ", ".join(f"`{key}`" for key in ids)])
+    return "\n".join(lines) + "\n"
+
+
 def render_explanation(
     *,
     compatibility: dict[str, Any],
     manifest: dict[str, Any],
     requirements: dict[str, dict[str, Any]],
 ) -> str:
-    """Render Cognition's stable interpretation of one official TCK run."""
-    summary = compatibility.get("summary", {})
-    summary = summary if isinstance(summary, dict) else {}
-    counts = manifest["requirementCounts"]
+    """Render Cognition's interpretation of one official TCK run."""
     lines = [
         "# Cognition A2A v1 TCK Explanation",
         "",
@@ -173,30 +244,14 @@ def render_explanation(
         f"- Suite: `{manifest['suite']}`",
         f"- Workflow: {manifest['workflowUrl'] or 'local/manual run'}",
         "",
-        "## Compatibility result",
-        "",
-        f"- Overall compatibility: `{summary.get('overall_compatibility', 'unknown')}`",
-        f"- MUST compatibility: `{summary.get('must_compatibility', 'unknown')}`",
-        f"- SHOULD compatibility: `{summary.get('should_compatibility', 'unknown')}`",
-        f"- MAY compatibility: `{summary.get('may_compatibility', 'unknown')}`",
-        "",
-        "| Level | PASS | FAIL | SKIPPED | NOT TESTED |",
-        "|---|---:|---:|---:|---:|",
+        _coverage_summary(compatibility, manifest, requirements),
     ]
-    for level in ("MUST", "SHOULD", "MAY"):
-        level_counts = counts.get(level, {})
-        lines.append(
-            f"| {level} | {level_counts.get('PASS', 0)} | "
-            f"{level_counts.get('FAIL', 0)} | {level_counts.get('SKIPPED', 0)} | "
-            f"{level_counts.get('NOT TESTED', 0)} |"
-        )
-
     failed = [
         (requirement_id, result)
         for requirement_id, result in sorted(requirements.items())
         if result.get("status") == "FAIL"
     ]
-    lines.extend(["", "## Non-passing requirements", ""])
+    lines.extend(["## Failed requirements", ""])
     if not failed:
         lines.append("No requirements were reported as failed.")
     else:
@@ -204,34 +259,20 @@ def render_explanation(
             errors = result.get("errors", [])
             explanation = "; ".join(str(error) for error in errors) or "No error detail reported"
             assessment = manifest["findingAssessments"][requirement_id]
-            lines.append(
-                f"- `{requirement_id}` ({result.get('level', 'UNKNOWN')}): {explanation}"
-            )
-            lines.append(
-                f"  - Cognition assessment: {assessment['classification']}"
-            )
+            lines.append(f"- `{requirement_id}` ({result.get('level', 'UNKNOWN')}): {explanation}")
+            lines.append(f"  - Cognition assessment: {assessment['classification']}")
             lines.append(f"  - Fixability: {assessment['fixability']}")
             lines.append(f"  - Reason: {assessment['reason']}")
             if issue_url := assessment.get("upstreamIssue"):
                 lines.append(f"  - Upstream issue: {issue_url}")
 
-    conclusion = (
-        "PASS — all applicable MUST requirements passed and the TCK process completed."
-        if manifest["conformancePassed"]
-        else "GAPS REPORTED — review the non-passing requirements before release."
-    )
     lines.extend(
         [
             "",
-            "Skipped or not-tested requirements reflect transports or optional "
-            "capabilities not declared by the fixture and are not treated as failures.",
+            "## Release review",
             "",
-            "## Cognition conclusion",
-            "",
-            conclusion,
-            "",
-            "This result is advisory: Cognition publishes the report so users can "
-            "assess protocol alignment, but compatibility findings do not block "
+            "Cognition publishes this advisory report so users can assess "
+            "protocol alignment. Compatibility findings do not block "
             "the release. Failure to produce valid evidence remains a "
             "release-pipeline error.",
             "",
@@ -253,10 +294,7 @@ def _assess_failed_findings(
     for requirement_id, result in sorted(requirements.items()):
         if result.get("status") != "FAIL":
             continue
-        if (
-            requirement_id == "CORE-SEND-003"
-            and tck_sha == CORE_SEND_003_DEFECT_REVISION
-        ):
+        if requirement_id == "CORE-SEND-003" and tck_sha == CORE_SEND_003_DEFECT_REVISION:
             assessments[requirement_id] = {
                 "classification": "upstream-tck-defect",
                 "fixability": "not fixable in Cognition without violating A2A v1",
@@ -302,8 +340,7 @@ def _requirement_counts(
         status = str(result.get("status", "UNKNOWN"))
         counts.setdefault(level, Counter())[status] += 1
     return {
-        level: dict(sorted(level_counts.items()))
-        for level, level_counts in sorted(counts.items())
+        level: dict(sorted(level_counts.items())) for level, level_counts in sorted(counts.items())
     }
 
 
@@ -327,6 +364,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--command", required=True)
     parser.add_argument("--suite", choices=("must", "full"), required=True)
     parser.add_argument("--workflow-url", default="")
+    parser.add_argument("--summary-file", type=Path)
     parser.add_argument("--tck-exit-code", type=int, required=True)
     return parser.parse_args()
 
@@ -345,6 +383,7 @@ def main() -> int:
             command=args.command,
             suite=args.suite,
             workflow_url=args.workflow_url,
+            summary_file=args.summary_file,
             tck_exit_code=args.tck_exit_code,
         )
     except ValueError as exc:
