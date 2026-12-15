@@ -11,6 +11,11 @@ import pytest
 from fastapi import FastAPI
 from google.protobuf.json_format import MessageToDict  # type: ignore[import-untyped]
 
+from server.app.agent.outbound_a2a import (
+    AgentgatewayOutboundA2aTransport,
+    HttpA2aTransport,
+    OutboundA2aTarget,
+)
 from server.app.agent.runtime import (
     ArtifactEvent,
     DirectMessageEvent,
@@ -348,6 +353,33 @@ def _sse_events_from_text(text: str) -> list[dict]:
         for line in text.splitlines()
         if line.startswith("data: ")
     ]
+
+
+@pytest.mark.parametrize("gateway", [False, True], ids=["direct", "gateway"])
+async def test_outbound_jsonrpc_can_send_and_read_a_cognition_task(
+    setup_storage_backend: StorageBackend,
+    tmp_path,
+    gateway: bool,
+) -> None:
+    client = await _build_client(setup_storage_backend, tmp_path)
+    # Exercise each transport's own headers against a real JSON-RPC receiver.
+    del client.headers["A2A-Version"]
+    endpoint = "http://testserver/a2a/researcher"
+    target = OutboundA2aTarget(url="https://peer.example/a2a" if gateway else endpoint)
+    async with client:
+        transport = (
+            AgentgatewayOutboundA2aTransport(endpoint, http_client=client)
+            if gateway
+            else HttpA2aTransport(http_client=client)
+        )
+        sent = await transport.send_message(
+            target=target, message_id="interop", parts=[{"text": "Analyze"}]
+        )
+        assert sent.state == "completed"
+        assert sent.task_id
+        fetched = await transport.get_task(target=target, external_task_id=sent.task_id)
+        assert fetched.task_id == sent.task_id
+        assert fetched.state == "completed"
 
 
 async def test_send_get_list_and_idempotency_use_durable_runtime(
@@ -1027,6 +1059,54 @@ async def test_streaming_execution_timeout_emits_failed_terminal_status(
     )
     assert run is not None
     assert run.error_code == "EXECUTION_TIMEOUT"
+
+
+@pytest.mark.parametrize(
+    ("method", "version"),
+    [
+        ("SendMessage", "1.1"),
+        ("SendStreamingMessage", "1.99"),
+        ("SendMessage", "1.10.0"),
+        ("SendMessage", "2.0"),
+        ("SendMessage", "1.0.invalid"),
+    ],
+)
+async def test_unsupported_version_rejected_before_task_creation(
+    setup_storage_backend: StorageBackend,
+    tmp_path,
+    method: str,
+    version: str,
+) -> None:
+    client = await _build_client(setup_storage_backend, tmp_path)
+    request = _send_request()
+    request["method"] = method
+    async with client:
+        response = await client.post(
+            "/a2a/researcher", json=request, headers={"A2A-Version": version}
+        )
+        assert response.status_code == 200
+        assert response.headers["A2A-Version"] == "1.0"
+        assert response.json()["id"] == request["id"]
+        assert response.json()["error"]["code"] == -32009
+
+        listed = await client.post(
+            "/a2a/researcher",
+            json={"jsonrpc": "2.0", "id": "check", "method": "ListTasks", "params": {}},
+        )
+        assert not listed.json()["result"].get("tasks")
+
+
+async def test_patch_version_uses_advertised_major_and_minor(
+    setup_storage_backend: StorageBackend,
+    tmp_path,
+) -> None:
+    client = await _build_client(setup_storage_backend, tmp_path)
+    async with client:
+        response = await client.post(
+            "/a2a/researcher", json=_send_request(), headers={"A2A-Version": "1.0.1"}
+        )
+    assert response.headers["A2A-Version"] == "1.0"
+    assert response.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
 
 
 async def test_jsonrpc_trailing_slash_and_wrong_content_type_are_protocol_responses(
