@@ -231,6 +231,10 @@ See AGENTS.md for category definitions, DoD requirements, and precedence rules.
 
 ## Bug Fixes
 
+- **A2A task timestamps (layer 6).** Report the persisted task status time in live JSON-RPC responses, streamed updates and subsequent reads. [Send, replay, interruption and streaming regressions](tests/unit/test_a2a_jsonrpc_runtime.py) cover the missing timestamp that previously caused the TCK to skip `DM-SERIAL-003`.
+- **Outbound A2A JSON-RPC (layers 4 and 6).** Send `application/json` through both transports so peers can accept messages, task reads and extended card requests. [Round-trip tests](tests/unit/test_a2a_jsonrpc_runtime.py) and [discovery tests](tests/unit/test_outbound_a2a.py).
+- **Inbound A2A versions (layer 6).** Reject unsupported major or minor versions before creating tasks, including streaming sends. Ignore numeric patches for 1.0 compatibility. [Version regressions](tests/unit/test_a2a_jsonrpc_runtime.py).
+
 - **SQLite concurrent session startup (layer 2).** Enable checkpoint WAL during database initialization and serialize acquisition of shared LangGraph storage resources. Tested with simultaneous first-use sessions.
 
 - **MicroVM file transport with runtime middleware (layers 3–4).** Preserve shell-backed file tools when every installed middleware explicitly declares compatibility and agent and child policies permit it. Covered by the mixed-middleware cases in `test_microvm_graph_selects_file_transport`.
