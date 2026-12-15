@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from a2a.helpers.proto_helpers import (
@@ -12,12 +12,11 @@ from a2a.helpers.proto_helpers import (
     new_raw_artifact_update_event,
     new_text_artifact_update_event,
     new_text_message,
-    new_text_status_update_event,
     new_url_artifact_update_event,
 )
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
-from a2a.types import Role, TaskArtifactUpdateEvent, TaskState, TaskStatusUpdateEvent
+from a2a.types import Role, TaskArtifactUpdateEvent, TaskStatusUpdateEvent
 from a2a.utils.errors import (
     ContentTypeNotSupportedError,
     InvalidParamsError,
@@ -49,7 +48,7 @@ from server.app.agent.task_runtime import (
     TaskInput,
 )
 from server.app.exceptions import RuntimeTaskConflictError, RuntimeTaskNotFoundError
-from server.app.models import RunStatus, TaskStatus
+from server.app.models import RunStatus, RuntimeTask, TaskStatus
 from server.app.observability import (
     A2A_STREAM_CHUNK_BYTES,
     A2A_STREAM_FLUSH_DURATION,
@@ -81,6 +80,7 @@ from server.app.protocols.a2a.outbound_peer import (
 from server.app.protocols.a2a.task_store import (
     CognitionTaskStore,
     effective_scope_from_context,
+    project_task_status,
 )
 
 if TYPE_CHECKING:
@@ -89,17 +89,6 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 _ARTIFACT_NAME = "response"
-
-_TASK_STATUS_TO_A2A: dict[TaskStatus, int] = {
-    TaskStatus.SUBMITTED: TaskState.TASK_STATE_SUBMITTED,
-    TaskStatus.WORKING: TaskState.TASK_STATE_WORKING,
-    TaskStatus.INPUT_REQUIRED: TaskState.TASK_STATE_INPUT_REQUIRED,
-    TaskStatus.AUTH_REQUIRED: TaskState.TASK_STATE_AUTH_REQUIRED,
-    TaskStatus.COMPLETED: TaskState.TASK_STATE_COMPLETED,
-    TaskStatus.FAILED: TaskState.TASK_STATE_FAILED,
-    TaskStatus.CANCELED: TaskState.TASK_STATE_CANCELED,
-    TaskStatus.REJECTED: TaskState.TASK_STATE_REJECTED,
-}
 
 
 class CognitionA2AExecutor(AgentExecutor):
@@ -453,9 +442,7 @@ class CognitionA2AExecutor(AgentExecutor):
                 if current.status == TaskStatus.CANCELED:
                     if run_span is not None:
                         run_span.add_event("cognition.run.canceled")
-                    await event_queue.enqueue_event(
-                        _status_event(execution, TaskState.TASK_STATE_CANCELED, "Canceled")
-                    )
+                    await event_queue.enqueue_event(_status_event(current, "Canceled"))
                     return
 
                 if event is STREAM_TICK:
@@ -585,11 +572,6 @@ class CognitionA2AExecutor(AgentExecutor):
                     target_task_status = (
                         TaskStatus.AUTH_REQUIRED if is_auth_required else TaskStatus.INPUT_REQUIRED
                     )
-                    target_a2a_state = (
-                        TaskState.TASK_STATE_AUTH_REQUIRED
-                        if is_auth_required
-                        else TaskState.TASK_STATE_INPUT_REQUIRED
-                    )
                     reason = (
                         "Authorization required" if is_auth_required else "Human input required"
                     )
@@ -607,20 +589,14 @@ class CognitionA2AExecutor(AgentExecutor):
                                 reason += " Reply with 'retry' to resend the original message ID."
                             else:
                                 reason += " Automatic resend is disabled. Cancel after reconciliation."
-                    _task, _run, _event = await self._runtime.transition(
+                    task, _run, _event = await self._runtime.transition(
                         execution.task,
                         execution.run,
                         RunStatus.INTERRUPTED,
                         reason=reason,
                         task_status=target_task_status,
                     )
-                    await event_queue.enqueue_event(
-                        _status_event(
-                            execution,
-                            target_a2a_state,
-                            reason,
-                        )
-                    )
+                    await event_queue.enqueue_event(_status_event(task, reason))
                     return
 
                 if isinstance(event, ErrorEvent):
@@ -634,13 +610,8 @@ class CognitionA2AExecutor(AgentExecutor):
                                 ),
                             },
                         )
-                    if event.code == "ABORTED":
-                        status = RunStatus.ABORTED
-                        state = TaskState.TASK_STATE_CANCELED
-                    else:
-                        status = RunStatus.FAILED
-                        state = TaskState.TASK_STATE_FAILED
-                    await self._runtime.transition(
+                    status = RunStatus.ABORTED if event.code == "ABORTED" else RunStatus.FAILED
+                    task, _run, _event = await self._runtime.transition(
                         execution.task,
                         execution.run,
                         status,
@@ -648,7 +619,7 @@ class CognitionA2AExecutor(AgentExecutor):
                         error_code=event.code,
                     )
                     await event_queue.enqueue_event(
-                        _status_event(execution, state, event.message or status.value)
+                        _status_event(task, event.message or status.value)
                     )
                     return
 
@@ -662,20 +633,14 @@ class CognitionA2AExecutor(AgentExecutor):
                                 )
                             },
                         )
-                    await self._runtime.transition(
+                    task, _run, _event = await self._runtime.transition(
                         execution.task,
                         execution.run,
                         RunStatus.REJECTED,
                         reason=event.reason,
                         error_code="REJECTED",
                     )
-                    await event_queue.enqueue_event(
-                        _status_event(
-                            execution,
-                            TaskState.TASK_STATE_REJECTED,
-                            event.reason,
-                        )
-                    )
+                    await event_queue.enqueue_event(_status_event(task, event.reason))
                     return
 
                 if isinstance(event, UsageEvent):
@@ -759,20 +724,14 @@ class CognitionA2AExecutor(AgentExecutor):
                 agent_name=self._agent_name,
             )
             if execution is not None:
-                await self._runtime.transition(
+                task, _run, _event = await self._runtime.transition(
                     execution.task,
                     execution.run,
                     RunStatus.FAILED,
                     reason="Agent execution failed",
                     error_code="AGENT_ERROR",
                 )
-                await event_queue.enqueue_event(
-                    _status_event(
-                        execution,
-                        TaskState.TASK_STATE_FAILED,
-                        "Agent execution failed",
-                    )
-                )
+                await event_queue.enqueue_event(_status_event(task, "Agent execution failed"))
                 return
             raise
         finally:
@@ -801,7 +760,7 @@ class CognitionA2AExecutor(AgentExecutor):
         from server.app.observability import A2A_LIMIT_REJECTIONS_TOTAL
 
         A2A_LIMIT_REJECTIONS_TOTAL.labels(direction="output", limit=error_code).inc()
-        await self._runtime.transition(
+        task, _run, _event = await self._runtime.transition(
             execution.task,
             execution.run,
             RunStatus.FAILED,
@@ -809,11 +768,7 @@ class CognitionA2AExecutor(AgentExecutor):
             error_code=error_code,
         )
         await event_queue.enqueue_event(
-            _status_event(
-                execution,
-                TaskState.TASK_STATE_FAILED,
-                "A2A output exceeded the configured resource limit",
-            )
+            _status_event(task, "A2A output exceeded the configured resource limit")
         )
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
@@ -827,14 +782,7 @@ class CognitionA2AExecutor(AgentExecutor):
             )
         except RuntimeTaskNotFoundError as exc:
             raise TaskNotFoundError from exc
-        await event_queue.enqueue_event(
-            new_text_status_update_event(
-                task_id=task.id,
-                context_id=task.context_id,
-                state=TaskState.TASK_STATE_CANCELED,
-                text="Canceled",
-            )
-        )
+        await event_queue.enqueue_event(_status_event(task, "Canceled"))
 
     async def _complete(
         self,
@@ -857,9 +805,7 @@ class CognitionA2AExecutor(AgentExecutor):
             RunStatus.DONE,
         )
         if task.status == TaskStatus.CANCELED:
-            await event_queue.enqueue_event(
-                _status_event(execution, TaskState.TASK_STATE_CANCELED, "Canceled")
-            )
+            await event_queue.enqueue_event(_status_event(task, "Canceled"))
             return
         if not has_artifact:
             await event_queue.enqueue_event(
@@ -872,22 +818,13 @@ class CognitionA2AExecutor(AgentExecutor):
                     last_chunk=True,
                 )
             )
-        await event_queue.enqueue_event(
-            _status_event(execution, TaskState.TASK_STATE_COMPLETED, "Done")
-        )
+        await event_queue.enqueue_event(_status_event(task, "Done"))
 
 
-def _status_event(
-    execution: TaskExecution,
-    state: int,
-    text: str,
-) -> TaskStatusUpdateEvent:
-    return new_text_status_update_event(
-        task_id=execution.task.id,
-        context_id=execution.task.context_id,
-        state=cast(TaskState, state),
-        text=text,
-    )
+def _status_event(task: RuntimeTask, text: str) -> TaskStatusUpdateEvent:
+    status = project_task_status(task)
+    status.message.CopyFrom(new_text_message(text, task_id=task.id, context_id=task.context_id))
+    return TaskStatusUpdateEvent(task_id=task.id, context_id=task.context_id, status=status)
 
 
 def _artifact_event(
