@@ -1,6 +1,6 @@
 # Sessions & Messages
 
-A **session** is the unit of conversation in Cognition. It owns a LangGraph thread, binds to a specific agent, carries optional builder-authorized runtime scope, and persists across server restarts. Every message sent to a session creates a **run** and streams that run back over Server-Sent Events (SSE).
+A **session** is the unit of conversation in Cognition. It owns a LangGraph thread, binds to a specific agent, carries optional builder-authorized runtime scope, and persists across restarts when backed by durable storage. Every message sent to a session creates a **run** and streams that run back over Server-Sent Events (SSE).
 
 ---
 
@@ -35,7 +35,7 @@ Defined in `server/app/models.py:Session`:
 | `thread_id` | `str` (UUID) | LangGraph checkpoint thread ID; one-to-one with the reusable conversation session |
 | `title` | `str` | Human-readable session name |
 | `status` | `SessionStatus` | `idle`, `active`, `waiting_for_approval`, `aborted`, `failed`, `done`, `expired`, or legacy aliases |
-| `agent_name` | `str` | Name of the bound agent (default: `"default"`) |
+| `agent_name` | `str` | Required name of a provisioned Agent in this scope |
 | `config` | `SessionConfig` | Per-session LLM overrides (provider, model, temperature) |
 | `scopes` | `dict[str, str]` | Builder-defined scope key-value pairs (e.g. `{"user": "alice", "project": "proj-123"}`) |
 | `metadata` | `dict[str, str]` | Arbitrary builder-defined correlation metadata |
@@ -46,22 +46,16 @@ Defined in `server/app/models.py:Session`:
 
 ### Creating a Session
 
+Provision a `primary` or `all` Agent first. The [quick start](../guides/getting-started.md)
+creates `hello`. Every new session requires an explicit `agent_name` visible
+in the same trusted scope. You can attach flat string metadata for correlation.
+
 ```bash
-# Default agent
-curl -X POST http://localhost:8000/sessions \
-  -H "Content-Type: application/json" \
-  -d '{"title": "My session"}'
-
-# Specific agent
-curl -X POST http://localhost:8000/sessions \
-  -H "Content-Type: application/json" \
-  -d '{"title": "Code review", "agent_name": "readonly"}'
-
-# Session with orchestration metadata
-curl -X POST http://localhost:8000/sessions \
+curl -fsS http://localhost:8000/sessions \
   -H "Content-Type: application/json" \
   -d '{
     "title": "PR review session",
+    "agent_name": "hello",
     "metadata": {
       "workflow_id": "pr-review",
       "repository": "myorg/myrepo",
@@ -72,15 +66,15 @@ curl -X POST http://localhost:8000/sessions \
 
 ### Per-Session LLM Override
 
-A session can override the server's default LLM:
+Use the [Agent's provider binding](../guides/configuration.md#session-config-guidance)
+for a stable model selection. To adjust a generation parameter for this session,
+patch its configuration. An explicit Agent temperature takes precedence.
 
 ```bash
 curl -X PATCH http://localhost:8000/sessions/{id} \
   -H "Content-Type: application/json" \
-  -d '{"config": {"model": "gpt-4o-mini", "temperature": 0.2}}'
+  -d '{"config": {"temperature": 0.2}}'
 ```
-
-If only `model` is provided, Cognition resolves the provider from the ConfigRegistry (first enabled provider by priority). Use `provider_id` to pin a specific provider config.
 
 ### Session Metadata
 
@@ -202,21 +196,9 @@ curl -N -X POST http://localhost:8000/sessions/${SESSION}/messages \
   -d '{"content": "List the files in this directory."}'
 ```
 
-Python example using `httpx`:
-
-```python
-import httpx, json
-
-with httpx.stream(
-    "POST",
-    f"http://localhost:8000/sessions/{session_id}/messages",
-    json={"content": "List files."},
-) as r:
-    for line in r.iter_lines():
-        if line.startswith("data:"):
-            event = json.loads(line[5:])
-            print(event)
-```
+See the [Python and TypeScript examples](../guides/getting-started.md#read-the-stream-in-your-application)
+for reading the event name and JSON data together, including interruptions
+and stream errors.
 
 ### Async Completion Callback
 
@@ -264,19 +246,20 @@ Current behavior notes:
 
 ## Reconnection
 
-The SSE stream implements automatic reconnection via the `Last-Event-ID` mechanism, implemented in `server/app/api/sse.py`.
+Use the [run event stream](../guides/api-reference.md#runs-and-events)
+to recover retained events after a disconnect. Find the run with
+`GET /sessions/{session_id}/runs`, then request
+`GET /sessions/{session_id}/runs/{run_id}/events/stream`. Save each
+`runtime_event` ID and send it as `Last-Event-ID` to continue **after** that
+sequence at the same visibility.
 
-### How It Works
-
-1. Every event is assigned a sequential numeric ID and sent as `id: <n>`.
-2. The server maintains an `EventBuffer` (default capacity: 100 events) per session in memory.
-3. The client sends the `Last-Event-ID` header on reconnection.
-4. The server replays any buffered events with IDs greater than `Last-Event-ID`.
-5. A `reconnected` event is sent first to confirm the reconnection, followed by replayed events.
+Native message streams have a separate in-memory event buffer. Their event IDs
+are local to the stream. Repeating a message POST can start another run. Read
+message history to recover the completed answer.
 
 ### Heartbeat
 
-The server sends a keepalive comment every 15 seconds (configurable via `COGNITION_SSE_HEARTBEAT_INTERVAL`):
+The server sends a keepalive comment every 15 seconds (configurable via `COGNITION_SSE_HEARTBEAT_INTERVAL_SECONDS`):
 
 ```
 :heartbeat
@@ -285,13 +268,8 @@ The server sends a keepalive comment every 15 seconds (configurable via `COGNITI
 
 This prevents proxies and load balancers from closing idle SSE connections. The comment is invisible to application-level event handlers.
 
-### Reconnection Configuration
-
-| Setting | Environment Variable | Default |
-|---|---|---|
-| SSE retry hint | `COGNITION_SSE_RETRY_INTERVAL` | `3000` ms |
-| Heartbeat interval | `COGNITION_SSE_HEARTBEAT_INTERVAL` | `15.0` s |
-| Event buffer size | `COGNITION_SSE_BUFFER_SIZE` | `100` events |
+See [SSE streaming settings](../guides/configuration.md#sse-streaming) for
+the heartbeat setting and in-memory buffer size.
 
 ---
 
@@ -311,9 +289,9 @@ Response:
 
 ```json
 {
-  "messages": [...],
-  "total": 142,
-  "has_more": true
+  "messages": [],
+  "total": 0,
+  "has_more": false
 }
 ```
 

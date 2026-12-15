@@ -1,444 +1,131 @@
 # Getting Started
 
-Cognition is a backend service your application talks to over HTTP. You deploy it alongside your app, point it at an LLM provider, and send messages from your code — Cognition handles the agent loop, tool execution, streaming, and persistence.
+Run one Agent locally, send a message, then continue the same conversation
+from your application. The [README quick start](https://github.com/CognicellAI/Cognition#quick-start)
+contains the same setup commands.
 
-This guide gets you from zero to a working integration in under 15 minutes.
+## Start the server and send a message
 
----
+--8<-- "README.md:quickstart"
 
-## Contents
+`/ready` should return `{"ready":true}`. The first POST creates a reusable
+Agent called `hello`. The second binds a new session to that Agent. Save the
+session ID. The last request starts one run and streams its events until
+`event: done` on success.
 
-- [1. Deploy Cognition](#1-deploy-cognition)
-- [2. Connect your first LLM provider](#2-connect-your-first-llm-provider)
-- [3. Send a message from your application](#3-send-a-message-from-your-application)
-- [4. Parse the streaming response](#4-parse-the-streaming-response)
-- [5. Persist context across turns](#5-persist-context-across-turns)
-- [6. Connect external capability](#6-connect-external-capability)
-- [7. Scope sessions to your users](#7-scope-sessions-to-your-users)
-- [What's next](#whats-next)
+The host-local execution flag lets the Agent run commands on your machine.
+Use a trusted development workspace and an isolated [sandbox](../concepts/sandboxes/index.md)
+before accepting untrusted input. For a different model or endpoint, update
+both the provider configuration and its [deployment binding](configuration.md#provider-bindings).
 
----
+## Continue the conversation
 
-## 1. Deploy Cognition
+Send another message with the same session ID after the run finishes. Create a
+new session with `{"agent_name":"hello"}` for a separate conversation. You only
+need to provision the Agent once in the same scope.
 
-The fastest path is Docker Compose. Clone the repo, set your API key, and start:
+```sh
+curl -fsSN "http://127.0.0.1:8000/sessions/$session_id/messages" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: text/event-stream' \
+  -d '{"content":"Translate your greeting into Spanish."}'
 
-```bash
-git clone https://github.com/CognicellAI/Cognition.git
-cd Cognition
-
-# Create your env file — this is where secrets live, never config.yaml
-cp .env.example .env
+curl -fsS "http://127.0.0.1:8000/sessions/$session_id/messages" | jq .
 ```
 
-Edit `.env` — add your API key for whichever provider you want to start with:
+## Read the stream in your application
 
-```bash
-# .env
-COGNITION_OPENAI_COMPATIBLE_API_KEY=sk-or-v1-...   # OpenRouter
-# or
-OPENAI_API_KEY=sk-...                               # OpenAI
-# or
-ANTHROPIC_API_KEY=sk-ant-...                        # Anthropic
-```
+In a native [Server-Sent Events stream](api-reference.md#sse-event-types),
+`event:` gives the event type and `data:` carries JSON. A network chunk may
+contain part of an event or several events. Append `token` content as it
+arrives. The final `done` event includes the assistant message, so appending
+that text again can duplicate the answer. Inspect `error` and `interrupt` even
+when HTTP returned `200`.
 
-Then configure the provider in `.cognition/config.yaml` (create the file if it doesn't exist):
+### Python
 
-```yaml
-# .cognition/config.yaml
-llm:
-  - id: openrouter
-    provider: openai_compatible
-    model: google/gemini-2.5-flash-preview
-    base_url: https://openrouter.ai/api/v1
-    api_key_env: COGNITION_OPENAI_COMPATIBLE_API_KEY
-```
-
-Start the server:
-
-```bash
-docker compose up -d cognition
-```
-
-Verify it's up:
-
-```bash
-curl -s http://localhost:8000/health
-# {"status": "healthy", "version": "0.10.0", ...}
-```
-
-> **Don't want Docker?** Install with `uv sync --extra openai` and run `uv run uvicorn server.app.main:app --reload --port 8000`. See [Deployment](./deployment.md) for production options (PostgreSQL, Kubernetes, multi-instance).
-
----
-
-## 2. Connect your first LLM provider
-
-The `llm:` section in `.cognition/config.yaml` seeds the ConfigRegistry on first startup. You can also manage providers live via the API — changes take effect immediately, no restart required.
-
-Cognition resolves provider configuration into a concrete LangChain model before the run starts, then hands that model to Deep Agents. The safest way to refer to a configured provider later is by `provider_id`.
-
-### Supported providers
-
-| Provider | `provider` value | Key env var | Notes |
-|---|---|---|---|
-| OpenAI | `openai` | `OPENAI_API_KEY` | |
-| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | |
-| AWS Bedrock | `bedrock` | ambient AWS credentials | Instance role, ECS task role, IRSA — no static keys needed |
-| OpenAI-compatible | `openai_compatible` | `COGNITION_OPENAI_COMPATIBLE_API_KEY` | OpenRouter, vLLM, Ollama, LM Studio, any OpenAI-spec endpoint |
-| Google Vertex AI | `google_vertexai` | application default credentials | |
-| Google AI Studio | `google_genai` | `GOOGLE_API_KEY` | |
-
-### Switching providers at runtime
-
-You do not need to restart Cognition to change providers. Use the API:
-
-```bash
-# Add a new provider
-curl -X POST http://localhost:8000/models/providers \
-  -H "Content-Type: application/json" \
-  -d '{
-    "id": "claude",
-    "provider": "anthropic",
-    "model": "claude-sonnet-4-6",
-    "api_key_env": "ANTHROPIC_API_KEY",
-    "enabled": true,
-    "priority": 1
-  }'
-
-# Test it before using it
-curl -X POST http://localhost:8000/models/providers/claude/test
-# {"success": true, "provider": "anthropic", "model": "claude-sonnet-4-6", ...}
-
-# List all configured providers
-curl http://localhost:8000/models/providers
-```
-
-The `priority` field controls which provider is used when a session doesn't specify one — lower number means higher priority.
-
-### Recommended binding pattern
-
-When you later update a session, prefer:
-
-```json
-{
-  "config": {
-    "provider_id": "claude"
-  }
-}
-```
-
-Instead of relying on `model` alone.
-
-If you send only `config.model`, Cognition accepts it only when exactly one enabled provider type matches that model. Ambiguous or unknown model-only selection returns `422`.
-
----
-
-## 3. Send a message from your application
-
-Cognition uses a session model: create a session once, send messages into it, and the agent maintains conversational context. Sessions map naturally to a user conversation or task.
-
-### Create a session
+Save this as `chat.py` and run `uv run --no-project --with httpx-sse python chat.py "$session_id"`
+in the terminal where you saved the session ID.
 
 ```python
+import sys
+
 import httpx
+from httpx_sse import connect_sse
 
-COGNITION_URL = "http://localhost:8000"
 
-async def create_session(title: str) -> str:
-    async with httpx.AsyncClient() as client:
-        resp = await client.post(
-            f"{COGNITION_URL}/sessions",
-            json={"title": title},
-        )
-        resp.raise_for_status()
-        return resp.json()["id"]
+def send(session_id: str, content: str) -> None:
+    url = f"http://127.0.0.1:8000/sessions/{session_id}/messages"
+    with httpx.Client(timeout=120) as client:
+        with connect_sse(client, "POST", url, json={"content": content}) as source:
+            source.response.raise_for_status()
+            for event in source.iter_sse():
+                if event.event == "token":
+                    print(event.json()["content"], end="", flush=True)
+                elif event.event == "done":
+                    print()
+                    return
+                elif event.event in ("error", "interrupt"):
+                    raise RuntimeError(f"{event.event}: {event.data}")
+    raise RuntimeError("Stream closed before completion")
+
+
+send(sys.argv[1], "Summarize our conversation.")
 ```
 
-```typescript
-const COGNITION_URL = "http://localhost:8000";
+### TypeScript
 
-async function createSession(title: string): Promise<string> {
-  const resp = await fetch(`${COGNITION_URL}/sessions`, {
+Save this as `chat.mts` and run `node chat.mts "$session_id"` with Node.js 24.
+This example reads Cognition's native single-line JSON events.
+
+```typescript
+async function send(sessionId: string, content: string) {
+  const url = `http://127.0.0.1:8000/sessions/${sessionId}/messages`
+  const response = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title }),
-  });
-  const data = await resp.json();
-  return data.id;
-}
-```
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({ content }),
+  })
+  if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
 
-### Send a message and stream the response
-
-Messages stream back as [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events). Every chunk has an `event:` type and a JSON `data:` payload.
-
-```python
-async def send_message(session_id: str, content: str):
-    async with httpx.AsyncClient(timeout=120) as client:
-        async with client.stream(
-            "POST",
-            f"{COGNITION_URL}/sessions/{session_id}/messages",
-            json={"content": content},
-            headers={"Accept": "text/event-stream"},
-        ) as response:
-            async for line in response.aiter_lines():
-                if line.startswith("data: "):
-                    import json
-                    event_data = json.loads(line[6:])
-                    yield event_data
-```
-
-```typescript
-async function* sendMessage(sessionId: string, content: string) {
-  const resp = await fetch(
-    `${COGNITION_URL}/sessions/${sessionId}/messages`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "text/event-stream",
-      },
-      body: JSON.stringify({ content }),
-    }
-  );
-
-  const reader = resp.body!.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      if (line.startsWith("data: ")) {
-        yield JSON.parse(line.slice(6));
+  let buffer = ""
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    const frames = (buffer + chunk).split(/\r?\n\r?\n/)
+    buffer = frames.pop() ?? ""
+    for (const frame of frames) {
+      const type = /^event: *(.*)$/m.exec(frame)?.[1]
+      const data = /^data: *(.*)$/m.exec(frame)?.[1]
+      if (type === "token" && data) process.stdout.write(JSON.parse(data).content)
+      if (type === "done") {
+        process.stdout.write("\n")
+        return
       }
+      if (type === "error" || type === "interrupt") throw new Error(`${type}: ${data}`)
     }
   }
-}
-```
-
----
-
-## 4. Parse the streaming response
-
-Every event has a type. Here are the ones you'll use in a UI:
-
-| Event type | `data` fields | What to do |
-|---|---|---|
-| `token` | `content: string` | Append to the response text buffer |
-| `tool_call` | `name`, `args`, `id` | Show a "running tool…" indicator |
-| `tool_result` | `tool_call_id`, `output`, `exit_code` | Hide the indicator; optionally show the output |
-| `status` | `status: "thinking" \| "idle"` | Drive a loading spinner |
-| `usage` | `status`, nullable token fields, `model_calls`, `model` | Show provider-reported usage availability |
-| `done` | `assistant_data` | Final message stored; stream is complete |
-| `error` | `message`, `code` | Show an error; stream is terminated |
-
-`tool_call.id` always matches `tool_result.tool_call_id` — use this to correlate which spinner to replace with which result.
-
-### Minimal example: print the response
-
-```python
-async def ask(session_id: str, question: str) -> str:
-    response_text = ""
-    async for event in send_message(session_id, question):
-        match event.get("event"):
-            case "token":
-                response_text += event["content"]
-                print(event["content"], end="", flush=True)
-            case "done":
-                print()  # newline after streaming
-            case "error":
-                raise RuntimeError(event["message"])
-    return response_text
-```
-
-### React component example
-
-```typescript
-function AgentChat({ sessionId }: { sessionId: string }) {
-  const [response, setResponse] = useState("");
-  const [thinking, setThinking] = useState(false);
-  const [activeTools, setActiveTools] = useState<Record<string, string>>({});
-
-  async function submit(content: string) {
-    setResponse("");
-    setThinking(true);
-
-    for await (const event of sendMessage(sessionId, content)) {
-      switch (event.event) {
-        case "token":
-          setResponse((r) => r + event.content);
-          break;
-        case "tool_call":
-          setActiveTools((t) => ({ ...t, [event.id]: event.name }));
-          break;
-        case "tool_result":
-          setActiveTools((t) => {
-            const { [event.tool_call_id]: _, ...rest } = t;
-            return rest;
-          });
-          break;
-        case "status":
-          setThinking(event.status === "thinking");
-          break;
-        case "done":
-          setThinking(false);
-          break;
-      }
-    }
-  }
-
-  return (
-    <div>
-      {thinking && <Spinner />}
-      {Object.entries(activeTools).map(([id, name]) => (
-        <ToolBadge key={id} name={name} />
-      ))}
-      <div>{response}</div>
-    </div>
-  );
-}
-```
-
----
-
-## 5. Persist context across turns
-
-Sessions automatically persist conversation history — just reuse the same session ID:
-
-```python
-session_id = await create_session("Refactor auth module")
-
-# Turn 1
-await ask(session_id, "Read src/auth.py and summarise the current structure.")
-
-# Turn 2 — agent remembers the previous exchange
-await ask(session_id, "Now refactor it to use JWT tokens.")
-
-# Turn 3
-await ask(session_id, "Write tests for the new implementation.")
-```
-
-Sessions survive server restarts (SQLite or Postgres, depending on your backend). Retrieve a session's message history at any time:
-
-```bash
-curl "http://localhost:8000/sessions/$SESSION/messages?limit=50"
-```
-
-To cancel a running agent operation (e.g., if the user clicks Stop):
-
-```bash
-curl -X POST "http://localhost:8000/sessions/$SESSION/abort"
-```
-
----
-
-## 6. Connect external capability
-
-Cognition v0.14 does not load Cognition-managed Python tools from `.cognition/tools/` or `/tools`. Connect capability through the surfaces that match where the work should live:
-
-| Need | Use |
-|---|---|
-| Builder-managed systems such as GitHub, Jira, Slack, databases, or internal APIs | Agent-owned MCP servers |
-| Reusable procedures, scripts, and domain playbooks | Skills installed into the Deep Agents backend/sandbox |
-| Runtime guardrails, retries, approvals, or telemetry | Middleware |
-| Filesystem/process execution | The configured sandbox backend and Deep Agents-native runtime tools |
-
-For remote tools, add MCP servers to the Agent definition and admit their origins at deployment:
-
-```yaml
-mcp:
-  servers:
-    github:
-      url: https://mcp-egress.internal/mcp/github
-      auth:
-        type: workload_token_exchange
-        profile: production_egress
-```
-
-```bash
-export COGNITION_MCP_OUTBOUND_TRANSPORT_ENABLED=true
-export COGNITION_MCP_ALLOWED_ORIGINS=https://mcp-egress.internal
-```
-
-The allowlist matches only `scheme://host[:port]`; the Agent-owned MCP server URL keeps its path.
-
----
-
-## 7. Scope sessions to your users
-
-In a multi-user application, you must isolate sessions by user. Cognition enforces this through scope headers.
-
-Scope keys are **builder-defined** — you choose the keys that match your application's tenancy model. Cognition does not hardcode a vocabulary.
-
-Enable scoping in your deployment config:
-
-```bash
-COGNITION_SCOPING_ENABLED=true
-COGNITION_SCOPE_KEYS=["user"]
-```
-
-Then pass the user's identity with every request:
-
-```python
-USER_ID = "user_abc123"
-
-headers = {
-    "Content-Type": "application/json",
-    "X-Cognition-Scope-User": USER_ID,
+  throw new Error("Stream closed before completion")
 }
 
-# Create session — scoped to this user
-session = await client.post(
-    f"{COGNITION_URL}/sessions",
-    json={"title": "My task"},
-    headers=headers,
-)
-
-# List sessions — only this user's sessions are returned
-sessions = await client.get(
-    f"{COGNITION_URL}/sessions",
-    headers=headers,
-)
+await send(process.argv[2], "Summarize our conversation.")
 ```
 
-A missing scope header returns `403 Forbidden` — fail-closed, never fail-open. Users cannot access each other's sessions, message history, or stored memories.
+## Troubleshoot a first turn
 
-For per-project isolation, add a project dimension:
+| Symptom | What to check |
+| --- | --- |
+| `/ready` returns `503` | Check the configured storage backend and artifact store. |
+| Session creation returns `422` | Supply `agent_name`. Check `GET /agents` in the same scope for a `primary` or `all` Agent. |
+| Provider binding unavailable | Compare the provider ID, model, endpoint, credential variable name and trusted scope with the deployment grant. |
+| `interrupt` | Handle the [approval request](api-reference.md#post-sessionssession_idresume) before sending another message. |
+| The connection closes early | Inspect [runs and retained events](api-reference.md#runs-and-events) before retrying. Resending a message can start another run. |
 
-```bash
-COGNITION_SCOPE_KEYS=["user", "project"]
-```
+## Connect your application
 
-```python
-headers = {
-    "X-Cognition-Scope-User": "alice",
-    "X-Cognition-Scope-Project": "proj-456",
-}
-```
+Keep the native API behind a trusted service. Authenticate the caller, discard
+caller-supplied scope headers, and inject [scope values](../concepts/security.md)
+from verified identity. Use the same scope for provisioning, sessions and
+follow-up reads. Keep provider credentials on the server.
 
-The scope flows through the full stack: headers → `SessionScope` → `effective_scope` → `CognitionContext` → LangGraph runtime context → middleware → tools. Tools read scope from `runtime.context`, never from model-supplied arguments.
-
----
-
-## What's next
-
-You have a running Cognition instance, a connected LLM provider, streaming working in your app, and sessions scoped to your users. The natural next steps:
-
-| What you want to do | Where to go |
-|---|---|
-| Create custom agent personas (different prompts, tools, models per agent) | [Extending Agents → Custom Agents](./extending-agents.md#3-custom-agents) |
-| Inject project-specific context into every session (AGENTS.md) | [Extending Agents → Memory](./extending-agents.md#1-memory-agentsmd) |
-| Add skills — progressive disclosure docs the agent reads on demand | [Extending Agents → Skills](./extending-agents.md#2-skills-skillmd) |
-| Add retry logic, PII redaction, or call limits to tools | [Configuration → Middleware](./configuration.md#agent-defaults) |
-| Connect remote MCP tool servers | [Extending Agents → MCP Tool Servers](./extending-agents.md#6-mcp-tool-servers) |
-| Expose agents via A2A for external system integration | [Extending Agents → A2A Exposure](./extending-agents.md#7-exposing-agents-via-a2a) |
-| Use artifacts for durable state outside the context window | [API Reference → Artifacts](./api-reference.md#artifacts) |
-| Discover deployment capabilities programmatically | [API Reference → Capabilities](./api-reference.md#capabilities) |
-| Run agent code in a Docker container instead of the server process | [Deployment → Docker Sandbox](./deployment.md) |
-| Move to PostgreSQL and run multiple server instances | [Deployment](./deployment.md) |
-| See every endpoint and SSE event schema | [API Reference](./api-reference.md) |
+- [Add MCP servers, Skills or subagents](extending-agents.md)
+- [Expose the Agent through A2A](a2a.md)
+- [Deploy a shared runtime](deployment.md)

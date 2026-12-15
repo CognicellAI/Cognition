@@ -1,22 +1,20 @@
 # Extending Agents
 
-Cognition uses a definition-driven extension model. Agent behavior is assembled from Agent definitions, skills, MCP servers, middleware, and sandbox backends; v0.14 no longer loads Cognition-managed Python tool files or `/tools` API registrations.
+Choose where to configure each capability based on who controls it.
 
-| Level | Mechanism | Code Required | Hot-Reload |
-|---|---|---|---|
-| Memory | `AGENTS.md` | No | Yes |
-| Skills | Complete bundles in an Agent definition | No | Yes, with the Agent revision |
-| Agents | `.cognition/agents/` YAML or Markdown | No | Yes |
-| Middleware | Python classes | Yes | No |
-| MCP servers | Agent-owned remote Streamable HTTP endpoints | No | Yes |
-| A2A exposure | `a2a.exposed: true` on agent definition | No | Yes |
-| Custom LLM providers | Python factories | Yes | No |
-
----
+| Capability | Where to configure it |
+| --- | --- |
+| Memory | Paths in the Agent's `memory` list |
+| Skills | Workspace directories with `SKILL.md` |
+| Agents | Scoped `/agents` API or deployment-owned files under `.cognition/agents/` |
+| Middleware | Supported names and options in the Agent definition |
+| External tools | Agent-owned remote MCP servers and deployment bindings |
+| A2A exposure | `a2a.exposed` on an eligible Agent |
+| Model access | Provider configuration and a matching operator grant |
 
 ## 1. Memory (AGENTS.md)
 
-Place an `AGENTS.md` file in your project root. It is automatically injected into the agent's system prompt for every session in that project.
+Place an `AGENTS.md` file in the Agent's workspace and include its path in the Agent's `memory` list.
 
 Use memory for:
 - Project-specific rules and conventions
@@ -37,13 +35,15 @@ The database is PostgreSQL — never use SQLite in tests.
 - Migrations must be reviewed before merging
 ```
 
-Configure which memory files to load in `.cognition/config.yaml`:
+In an Agent definition, list paths visible in the workspace.
 
 ```yaml
-agent:
-  memory:
-    - "AGENTS.md"
-    - "docs/architecture.md"    # additional files
+name: reviewer
+mode: primary
+system_prompt: Review changes and report the tests that cover them.
+memory:
+  - AGENTS.md
+  - docs/architecture.md
 ```
 
 ---
@@ -52,51 +52,45 @@ agent:
 
 Skills are modular instruction sets for domain-specific tasks. The agent sees a skill's name and description and loads the full content only when it is relevant to the current task (progressive disclosure).
 
+### Install a Skill in the workspace
+
+Mount a directory under `<sandbox workspace>/skills/` before the run.
+For example, create these two files in the workspace visible to the Agent.
+
+```text
+skills/
+  review-changes/
+    SKILL.md
+    references/
+      checklist.md
+```
+
 ### SKILL.md Format
 
 ```markdown
-# Deploy App
+---
+name: review-changes
+description: Review a proposed change against the project checklist.
+---
 
-Use this skill when the user asks to deploy the application or push changes to production.
-
-## Prerequisites
-- Docker must be running
-- AWS credentials must be configured
-
-## Steps
-1. Run the test suite: `uv run pytest`
-2. Build the Docker image: `docker build -t myapp:latest .`
-3. Push to ECR: `docker push <account>.dkr.ecr.us-east-1.amazonaws.com/myapp:latest`
-4. Update the ECS service: `aws ecs update-service --cluster prod --service myapp --force-new-deployment`
+Read references/checklist.md before reviewing the diff.
+Report the affected behavior and the tests that exercise it.
 ```
 
-Skills are complete bundles inside the Agent definition. `content` is the
-bundle's `SKILL.md`; `files` carries progressive-disclosure supporting files:
+Put the checklist in `references/checklist.md`. Keep any scripts and
+supporting files in the same Skill directory. The builder supplies the
+workspace and controls access to it. Cognition passes the
+[configured workspace](configuration.md#workspace) Skills directory to
+Deep Agents. The Agent API has no top-level `skills` field.
 
-```yaml
-agent:
-  skills:
-    - name: my-skill
-      content: |
-        ---
-        name: my-skill
-        description: Apply the project review workflow
-        ---
-
-        # Review workflow
-
-        Read `references/checklist.md` before reviewing.
-      files:
-        references/checklist.md: |
-          - Verify tests
-          - Check tenant isolation
-```
+Use [`a2a.skills`](../concepts/a2a/agent-cards.md) to describe public
+capabilities for discovery. A card entry alone does not install a Skill.
 
 ---
 
 ## 3. Custom Agents
 
-Place agent definitions in `.cognition/agents/` as Markdown or YAML files. The file watcher reloads them automatically on change.
+Place deployment-owned definitions in `.cognition/agents/` as Markdown or YAML files. The server loads them at startup. File definitions can be visible across scopes. Provision scope-specific Agents through the [Agents API](api-reference.md#agents).
 
 ### Markdown Format
 
@@ -107,8 +101,6 @@ The filename (without extension) becomes the agent name. The YAML frontmatter pr
 # .cognition/agents/security-auditor.md
 mode: subagent
 description: Audits code for security vulnerabilities and reports findings with severity ratings
-tools:
-  - "run_semgrep"
 config:
   model: gpt-4o
   temperature: 0.1
@@ -138,9 +130,6 @@ description: Analyses datasets and generates statistical reports
 system_prompt: |
   You are a data analyst. Use pandas and matplotlib for analysis.
   Always validate data quality before drawing conclusions.
-tools:
-  - "load_csv"
-  - "plot_chart"
 config:
   model: gpt-4o
   temperature: 0.2
@@ -192,7 +181,7 @@ File-based agent definitions put these fields under `config:`. The `/agents` API
 
 ## 4. Tool Capability
 
-Cognition v0.14 does not load Cognition-managed Python tools from `.cognition/tools/`, `/tools`, inline source code, or module paths. Use one of these supported surfaces instead:
+Cognition does not load Cognition-managed Python tools from `.cognition/tools/`, `/tools`, inline source code, or module paths. Use one of these supported surfaces instead:
 
 | Need | Supported surface |
 |---|---|
@@ -207,83 +196,42 @@ For external tools, prefer MCP. See [MCP Tool Servers](#6-mcp-tool-servers).
 
 ## 5. Middleware
 
-Middleware intercepts the agent's processing loop. Use middleware for cross-cutting concerns: approval gates, custom telemetry, PII detection, retry logic.
+Use the `middleware` field of an Agent definition to configure behavior
+around model and tool calls. Cognition validates each name and its options.
+Unknown names and Python import paths are rejected.
 
 ### Upstream Middleware (No Code)
 
-Four upstream middleware components are available by name in `agent.middleware`:
-
 ```yaml
-agent:
-  middleware:
-    # Retry failed tool calls with exponential backoff
-    - name: tool_retry
-      max_retries: 3
-      backoff_factor: 2.0
-
-    # Hard cap on total tool invocations
-    - name: tool_call_limit
-      run_limit: 50
-      per_tool_limits:
-        execute_bash: 10
-
-    # Detect and redact PII before sending to the LLM
-    - name: pii
-      pii_types:
-        - email
-        - phone
-        - credit_card
-        - ip
-        - ssn
-      strategy: redact   # or "mask"
-
-    # Require human approval before specific tools execute
-    - name: human_in_the_loop
-      approve_tools:
-        - execute_bash
-        - file_write
+name: reviewer
+mode: primary
+system_prompt: Review changes and report the tests that cover them.
+middleware:
+  - name: tool_retry
+    max_retries: 2
+    tools: [read_file]
+  - name: tool_call_limit
+    tool_name: execute
+    run_limit: 10
+  - name: pii
+    pii_type: email
+    strategy: redact
+  - name: human_in_the_loop
+    interrupt_on:
+      execute: true
 ```
+
+Use a separate `tool_call_limit` entry for each tool or omit `tool_name`
+to apply a general limit. Specify at least one of `run_limit` or
+`thread_limit`. Limit retries to operations that are safe to repeat.
+Use one `pii_type` per entry.
 
 ### Custom Middleware
 
-Implement `deepagents.middleware.AgentMiddleware` and register it in `.cognition/config.yaml` as a dotted import path.
-
-```python
-# myapp/middleware/audit.py
-from deepagents.middleware import AgentMiddleware
-from myapp.audit_log import write_audit_event
-
-class AuditMiddleware(AgentMiddleware):
-    """Writes every tool call to an immutable audit log."""
-
-    async def awrap_tool_call(self, tool_call, handler):
-        # Called before the tool executes
-        write_audit_event(
-            event_type="tool_call",
-            tool=tool_call.name,
-            args=tool_call.args,
-        )
-        result = await handler(tool_call)
-        # Called after the tool executes
-        write_audit_event(
-            event_type="tool_result",
-            tool=tool_call.name,
-            exit_code=result.exit_code,
-        )
-        return result
-```
-
-Register in config:
-
-```yaml
-agent:
-  middleware:
-    - "myapp.middleware.audit.AuditMiddleware"
-    - name: tool_retry
-      max_retries: 2
-```
-
-String entries are imported directly; dict entries with a `name` key are treated as upstream middleware.
+For custom code, compose trusted middleware in the embedding application.
+When configuring a hosted Agent, keep the definition declarative. For
+structured output, supply an inline object schema or a name registered in
+`COGNITION_REGISTERED_RESPONSE_FORMATS`.
 
 ---
 
@@ -291,9 +239,13 @@ String entries are imported directly; dict entries with a `name` key are treated
 
 Connect an Agent to remote Model Context Protocol (MCP) servers. Servers are
 declared on the Agent and are part of its immutable configuration revision.
+Before provisioning, enable outbound transport and grant the server origins,
+URLs and authentication modes in the [deployment settings](deployment.md#runtime-authority-and-limits).
 
 ```yaml
 name: deploy-agent
+mode: primary
+system_prompt: Report deployment status using the approved tools.
 mcp:
   servers:
     github:
@@ -477,7 +429,7 @@ the [A2A Builder Guide](a2a.md). For protocol details, see the
 
 ## 8. Custom LLM Providers
 
-Cognition uses LangChain's `init_chat_model()` under the hood, which supports any provider that has a LangChain integration. The built-in provider types are:
+Cognition validates the provider type and model before constructing the LangChain chat model. Configure a [provider binding](configuration.md#provider-bindings) for the intended provider ID and scope first.
 
 | Type | LangChain Package | Credentials |
 |---|---|---|
@@ -504,7 +456,7 @@ curl -X POST http://localhost:8000/models/providers \
   }'
 ```
 
-Or define it in `.cognition/config.yaml` (bootstrapped on first startup):
+Alternatively, seed the `default` provider in `.cognition/config.yaml` and use `default` as the binding ID.
 
 ```yaml
 llm:
@@ -514,7 +466,7 @@ llm:
   api_key_env: MY_PROVIDER_API_KEY
 ```
 
-Test connectivity:
+Test the API-created provider by ID. For the file seed, substitute `default` for `my-provider`.
 
 ```bash
 curl -X POST http://localhost:8000/models/providers/my-provider/test
@@ -526,12 +478,10 @@ For providers not supported by `init_chat_model`, wrap them in a LangChain `Base
 
 ## Hot-Reload
 
-The file watcher (`server/app/file_watcher.py`) monitors `.cognition/middleware/` using `watchdog`. Agent definitions are reloaded through the config registry path. When watched files change:
-
-1. The relevant registry/configuration path is refreshed.
-2. Agent cache is invalidated so the next session uses the updated definition.
-
-No server restart required. Changes typically take effect within 1 second.
+Apply live changes through the [Agents API](api-reference.md#agents).
+Use the current ETag to detect conflicting edits. New runs resolve the
+updated definition. Existing runs keep their pinned configuration. Deploy
+and restart for changes to file-owned configuration or operator bindings.
 
 ### MCP transport failures
 

@@ -1,33 +1,28 @@
 # Cognition Documentation
 
-Cognition is a **headless agent orchestration backend**. Define your agent and
-get REST API, streaming, persistence, sandboxing, multi-user scoping, and
-observability automatically.
+Cognition runs Agents behind a REST and Server-Sent Events API or an
+A2A 1.0 JSON-RPC interface. Your application authenticates callers and
+supplies trusted scope. Cognition runs the Agent, persists its state and
+streams results.
 
-This site is organized around four documentation surfaces:
+## Choose a starting point
 
-- **Architecture** records code-derived C4 views, runtime flows, operational
-  constraints, and durable decisions.
-- **Concepts** explain individual subsystems.
-- **Guides** show how to perform concrete tasks.
-- **Blueprints** describe reference architectures for products built on
-  Cognition.
+| Goal | Guide |
+| --- | --- |
+| Run a local Agent and read the stream | [Getting Started](guides/getting-started.md) |
+| Authorize a model endpoint | [Provider bindings](guides/configuration.md#provider-bindings) |
+| Follow a run after a disconnect | [Runs and events](guides/api-reference.md#runs-and-events) |
+| Verify an Agent Card and invoke a task | [A2A builder guide](guides/a2a.md) |
+| Upgrade an existing installation | [Deployment and database upgrades](guides/deployment.md#upgrading) |
 
-If you want a course sequence rather than reference material, use
-[Learn agent development](/learn/).
+## Design an application
 
-## Start Here
-
-- [Getting Started](guides/getting-started.md): install, configure, and send
-  your first message.
 - [Core vs App Layer](guides/core-vs-app-layer.md): understand what Cognition
   owns versus what your product owns.
 - [Architecture](architecture/index.md): explore code-derived C4 diagrams,
   component boundaries, runtime flows, deployment topology, and decisions.
 - [Extending Agents](guides/extending-agents.md): add memory, skills, tools,
   subagents, middleware, MCP servers, and custom providers.
-- [A2A Builder Guide](guides/a2a.md): publish, describe, and securely expose
-  agents through A2A 1.0.
 - [AWS Lambda MicroVM Sandbox Setup](concepts/sandboxes/aws-lambda-microvm/setup.md):
   configure AWS-native MicroVM sandbox isolation for agent commands.
 

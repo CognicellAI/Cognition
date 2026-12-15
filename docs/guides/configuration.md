@@ -9,7 +9,10 @@ Cognition uses a 4-level configuration hierarchy. Higher levels override lower o
 4. Environment variables   (highest precedence; overrides everything)
 ```
 
-All `COGNITION_` environment variables map directly to settings fields. API keys and secrets should always be set via environment variables, never committed to YAML config files.
+Use the exact YAML paths or environment variable names in the tables below.
+For example, the sandbox backend maps to `server.sandbox_backend` in YAML
+and `COGNITION_SANDBOX_BACKEND` in the environment. Keep credential values out
+of version control. The `llm` mapping separately seeds a provider record.
 
 ---
 
@@ -30,7 +33,7 @@ Controls the HTTP server.
 | YAML key | Environment variable | Default | Description |
 |---|---|---|---|
 | `workspace.root` | `COGNITION_LOCAL_WORKSPACE_ROOT` | `.` | Host-local root for development workspaces and local state |
-| `sandbox.workspace_root` | `COGNITION_SANDBOX_WORKSPACE_ROOT` | `/workspace` | Builder-selected path visible inside remote sandboxes |
+| `server.sandbox_workspace_root` | `COGNITION_SANDBOX_WORKSPACE_ROOT` | `/workspace` | Builder-selected path visible inside remote sandboxes |
 
 The local workspace root is resolved to an absolute path at startup. Remote
 sandboxes use the separately configured sandbox workspace root. Builders mount
@@ -93,26 +96,44 @@ database or object store is unavailable.
 
 ## LLM Provider Configuration
 
-LLM provider and model settings are managed through the **ConfigRegistry**, a database-backed configuration store that supports hot-reloading. Provider configuration no longer lives in `Settings` or environment variables like `COGNITION_LLM_PROVIDER` / `COGNITION_LLM_MODEL`.
+Provider configuration has two parts. The deployment operator grants access
+to credentials and destinations. The builder selects an allowed provider
+for a run. Cognition resolves and validates that selection before constructing
+the chat model used by Deep Agents.
 
-### Canonical runtime flow
+### Provider bindings
 
-Cognition does not pass raw provider selection policy into Deep Agents. Instead, it follows one canonical flow:
+Set `COGNITION_PROVIDER_BINDINGS` to a JSON object keyed by provider ID.
+The default is `{}`, which grants no real model access. The
+[quick start](getting-started.md) uses this local binding for its seeded
+`default` provider. Export `OPENAI_API_KEY` separately in the server environment.
 
-1. select a model target from session config, agent config, or provider registry
-2. resolve provider-specific transport and credential fields
-3. build a concrete LangChain chat model
-4. pass that model into Deep Agents
+```sh
+export OPENAI_API_BASE=https://api.openai.com/v1
+export COGNITION_PROVIDER_BINDINGS='{"default":{"scope":{},"provider":"openai","models":["gpt-4o-mini"],"base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY"}}'
+```
 
-This means Cognition owns configuration, validation, and LangChain model construction. Deep Agents owns execution.
+- A grant must match the provider, allowed model, effective endpoint,
+  credential environment variable name, region and role. Exactly one matching
+  grant is required. A registry entry alone cannot authorize a credential.
+- All key-value pairs in a grant's `scope` must match the trusted request
+  scope. In a grant, `{}` allows **any scope**. Provider lookup can inherit
+  records from a broader scope, including an unscoped seed. Restrict each
+  grant and select the intended binding explicitly in a shared deployment.
+- For OpenAI-compatible gateways, see [scoped paths](deployment.md#model-gateways-with-scoped-paths)
+  for using `base_url_template` with a fixed authority.
 
 ### How it works
 
-1. The `llm:` section in `.cognition/config.yaml` is **bootstrapped** into the ConfigRegistry on first startup using `seed_if_absent` — YAML values provide defaults, but rows written via the API always take precedence.
-2. Providers can also be created, updated, and deleted at runtime via the REST API (`POST /models/providers`, `PATCH /models/providers/{id}`, `DELETE /models/providers/{id}`).
-3. To list available models for a provider: `GET /models/providers/{id}/models`.
-4. To verify credentials: `POST /models/providers/{id}/test`.
-5. Sessions reference a provider via `SessionConfig.provider_id`.
+1. On startup, a single `llm` mapping in `.cognition/config.yaml` seeds a
+   provider named `default` in the empty scope if absent. An existing row
+   keeps its values. A YAML sequence of providers is ignored.
+2. Manage additional records with [the providers API](api-reference.md#models).
+   Send `base_url` at the top level for `openai_compatible`.
+3. Check `GET /models/providers`, then use
+   `GET /models/providers/{id}/models` for discovery and
+   `POST /models/providers/{id}/test` to exercise the connection.
+4. Select the binding and model on the Agent. See [the scoped example](deployment.md#step-4-start-the-stack).
 
 ### Runtime selection precedence
 
@@ -123,14 +144,9 @@ When Cognition resolves a model for a session, it uses this precedence order:
 3. `AgentDefinition.config.provider` + `AgentDefinition.config.model`
 4. first enabled `ProviderConfig` by ascending `priority`
 
-Recommended usage:
-
-- prefer `provider_id` for stable runtime selection
-- use `provider` + `model` only for direct transient overrides
-- avoid model-only selection unless the mapping is unambiguous
-- treat `/models` as a catalog view over configured provider types, not as the full global models.dev inventory
-
-There is no silent provider fallback.
+The resolver uses this order for the values it receives. A session update
+can lose `provider_id` before the next run. See [session configuration](#session-config-guidance).
+There is no automatic failover when the selected provider fails.
 
 ### Supported provider types
 
@@ -151,41 +167,22 @@ There is no silent provider fallback.
 | `openai_compatible` requires `base_url` | Invalid config is rejected |
 | Non-`openai_compatible` providers reject `base_url` | Prevents mismatched transport config |
 | `bedrock` requires `region` | Invalid config is rejected |
-| Non-`bedrock` providers reject `region` | Prevents provider-specific field drift |
+| `region` applies to `bedrock` and `google_vertexai` | Other providers reject this field |
 | Non-`bedrock` providers reject `role_arn` | Prevents invalid cross-provider fields |
 
 These rules apply to both create and update requests.
 
 ### config.yaml `llm:` section format
 
+Use one mapping, paired with the [deployment binding](#provider-bindings).
+
 ```yaml
 # .cognition/config.yaml
 llm:
-  - provider: openai
-    model: gpt-4o
-
-  - provider: anthropic
-    model: claude-sonnet-4-20250514
-
-  - provider: bedrock
-    model: anthropic.claude-3-sonnet-20240229-v1:0
-    region: us-east-1
-    role_arn: arn:aws:iam::123456789012:role/BedrockAccess  # optional
-
-  - provider: openai_compatible
-    model: google/gemini-pro
-    base_url: https://openrouter.ai/api/v1
-    api_key_env: COGNITION_OPENAI_COMPATIBLE_API_KEY
-
-  - provider: google_genai
-    model: gemini-1.5-pro
-
-  - provider: google_vertexai
-    model: gemini-1.5-pro
-    region: us-central1
+  provider: openai
+  model: gpt-4o-mini
+  api_key_env: OPENAI_API_KEY
 ```
-
-Each entry supports the following fields:
 
 | Field | Required | Description |
 |---|---|---|
@@ -198,7 +195,7 @@ Each entry supports the following fields:
 
 The `llm:` section is a bootstrap surface, not the long-term source of truth. After startup, the effective provider registry lives in the ConfigRegistry and can be changed through the API without restart.
 
-For production systems and user-facing applications, prefer API-managed provider configs and bind sessions by `provider_id`.
+For shared deployments, verify a complete turn in the intended scope after provisioning the provider and Agent.
 
 ### Credential environment variables
 
@@ -217,8 +214,8 @@ For production systems and user-facing applications, prefer API-managed provider
 
 ```yaml
 llm:
-  - provider: openai
-    model: gpt-4o
+  provider: openai
+  model: gpt-4o
 ```
 
 ```bash
@@ -229,8 +226,8 @@ OPENAI_API_KEY=sk-...
 
 ```yaml
 llm:
-  - provider: anthropic
-    model: claude-sonnet-4-20250514
+  provider: anthropic
+  model: claude-sonnet-4-20250514
 ```
 
 ```bash
@@ -241,9 +238,9 @@ ANTHROPIC_API_KEY=sk-ant-...
 
 ```yaml
 llm:
-  - provider: bedrock
-    model: anthropic.claude-3-sonnet-20240229-v1:0
-    region: us-east-1
+  provider: bedrock
+  model: anthropic.claude-3-sonnet-20240229-v1:0
+  region: us-east-1
 ```
 
 ```bash
@@ -256,10 +253,10 @@ AWS_SECRET_ACCESS_KEY=...
 
 ```yaml
 llm:
-  - provider: openai_compatible
-    model: google/gemini-pro
-    base_url: https://openrouter.ai/api/v1
-    api_key_env: COGNITION_OPENAI_COMPATIBLE_API_KEY
+  provider: openai_compatible
+  model: google/gemini-pro
+  base_url: https://openrouter.ai/api/v1
+  api_key_env: COGNITION_OPENAI_COMPATIBLE_API_KEY
 ```
 
 ```bash
@@ -270,17 +267,17 @@ To use a local Ollama instance, configure it as an `openai_compatible` provider:
 
 ```yaml
 llm:
-  - provider: openai_compatible
-    model: llama3.2
-    base_url: http://localhost:11434/v1
+  provider: openai_compatible
+  model: llama3.2
+  base_url: http://localhost:11434/v1
 ```
 
 **Google Generative AI:**
 
 ```yaml
 llm:
-  - provider: google_genai
-    model: gemini-1.5-pro
+  provider: google_genai
+  model: gemini-1.5-pro
 ```
 
 ```bash
@@ -291,12 +288,12 @@ GOOGLE_API_KEY=AI...
 
 ```yaml
 llm:
-  - provider: google_vertexai
-    model: gemini-1.5-pro
-    region: us-central1
+  provider: google_vertexai
+  model: gemini-1.5-pro
+  region: us-central1
 ```
 
-Requires GCP Application Default Credentials to be configured.
+Set `COGNITION_VERTEX_PROJECT` and configure Application Default Credentials.
 
 **Mock (testing only):**
 
@@ -304,14 +301,19 @@ No credentials required. Returns deterministic responses. Used by unit tests. Th
 
 ### Session config guidance
 
-`SessionConfig` can set `provider_id`, `provider`, `model`, `temperature`, `max_tokens`, and `recursion_limit`.
+**Known limitation in the v0.18 candidate.** A session PATCH can accept
+`config.provider_id` and return `200`, then fail on the next message because
+the session update loses the provider ID. Use the binding name and model
+on the Agent for a stable selection. For example, given the
+[`demo` deployment binding](deployment.md#step-3-configure-environment),
+include these top-level fields in the Agent API request.
 
-Important rules:
+```json
+{"provider":"demo","model":"gpt-4o-mini"}
+```
 
-- `provider_id` is the safest and most explicit selector
-- `provider` requires `model`
-- `model` by itself is only accepted when it matches exactly one enabled provider type
-- if model-only selection is ambiguous or unknown, Cognition returns `422` instead of picking a provider silently
+Send a message to confirm that the selected model works. A successful
+configuration write alone only verifies admission of that request.
 
 ---
 
@@ -326,7 +328,7 @@ Important rules:
 
 ```env
 COGNITION_PERSISTENCE_BACKEND=postgres
-COGNITION_PERSISTENCE_URI=postgresql://user:password@host:5432/dbname
+COGNITION_PERSISTENCE_URI=postgresql+asyncpg://user:password@host:5432/dbname
 ```
 
 **Note:** An unknown `persistence.backend` value raises `StorageBackendError` at startup — there is no silent fallback to SQLite.
@@ -348,10 +350,10 @@ Cognition ships four sandbox backends:
 
 | YAML key | Environment variable | Default | Description |
 |---|---|---|---|
-| `sandbox.backend` | `COGNITION_SANDBOX_BACKEND` | `local` | `local`, `docker`, `kubernetes`, or `aws_lambda_microvm` |
+| `server.sandbox_backend` | `COGNITION_SANDBOX_BACKEND` | `local` | `local`, `docker`, `kubernetes`, or `aws_lambda_microvm` |
 | (environment only) | `COGNITION_ALLOW_UNSAFE_LOCAL_EXECUTION` | `false` | Explicitly allow the `local` backend to run commands as the Cognition host process. Use only for standalone development. |
-| `mcp.outbound_transport_enabled` | `COGNITION_MCP_OUTBOUND_TRANSPORT_ENABLED` | `false` | Explicitly permit remote MCP transport for Agent-owned MCP servers. |
-| `mcp.allowed_origins` | `COGNITION_MCP_ALLOWED_ORIGINS` | `[]` | Deployment-approved MCP origins as `scheme://host[:port]`; paths remain Agent-owned server config. |
+| `server.mcp_outbound_transport_enabled` | `COGNITION_MCP_OUTBOUND_TRANSPORT_ENABLED` | `false` | Explicitly permit remote MCP transport for Agent-owned MCP servers. |
+| `server.mcp_allowed_origins` | `COGNITION_MCP_ALLOWED_ORIGINS` | `[]` | Deployment-approved MCP origins as `scheme://host[:port]`; paths remain Agent-owned server config. |
 
 Production deployments should select `docker`, `kubernetes`, or
 `aws_lambda_microvm`. The `local` backend is intentionally unsafe because model
@@ -359,31 +361,29 @@ directed file and process operations run where the Cognition server runs.
 Strict defaults fail closed unless an operator opts into unsafe host-local
 behavior.
 
-### Docker settings (when `sandbox.backend = docker`)
+### Docker settings (when `server.sandbox_backend = docker`)
 
 | YAML key | Environment variable | Default | Description |
 |---|---|---|---|
-| `sandbox.docker_image` | `COGNITION_DOCKER_IMAGE` | `cognition-sandbox:latest` | Docker image for the sandbox container |
-| `sandbox.docker_network` | `COGNITION_DOCKER_NETWORK` | `none` | Container network mode |
-| `sandbox.docker_timeout` | `COGNITION_DOCKER_TIMEOUT` | `300` | Command execution timeout in seconds |
-| `sandbox.docker_memory_limit` | `COGNITION_DOCKER_MEMORY_LIMIT` | `512m` | Container memory limit |
-| `sandbox.docker_cpu_limit` | `COGNITION_DOCKER_CPU_LIMIT` | `1.0` | Container CPU limit (cores) |
-| `sandbox.docker_host_workspace` | `COGNITION_DOCKER_HOST_WORKSPACE` | `null` | Host path to mount into the container |
+| `server.docker_image` | `COGNITION_DOCKER_IMAGE` | `cognition-sandbox:latest` | Docker image for the sandbox container |
+| `server.docker_network` | `COGNITION_DOCKER_NETWORK` | `none` | Container network mode |
+| `server.docker_memory_limit` | `COGNITION_DOCKER_MEMORY_LIMIT` | `512m` | Container memory limit |
+| `server.docker_cpu_limit` | `COGNITION_DOCKER_CPU_LIMIT` | `1.0` | Container CPU limit (cores) |
 
-### Kubernetes settings (when `sandbox.backend = kubernetes`)
+### Kubernetes settings (when `server.sandbox_backend = kubernetes`)
 
 | YAML key | Environment variable | Default | Description |
 |---|---|---|---|
-| `sandbox.k8s.template` | `COGNITION_K8S_SANDBOX_TEMPLATE` | `cognition-sandbox` | SandboxTemplate CR name defining the sandbox pod spec |
-| `sandbox.k8s.namespace` | `COGNITION_K8S_SANDBOX_NAMESPACE` | `default` | Kubernetes namespace for sandbox CRs |
-| `sandbox.k8s.router_url` | `COGNITION_K8S_SANDBOX_ROUTER_URL` | `http://sandbox-router-svc.default.svc.cluster.local:8080` | sandbox-router service URL |
-| `sandbox.k8s.ttl` | `COGNITION_K8S_SANDBOX_TTL` | `3600` | Auto-cleanup after N seconds (safety net for abandoned sandboxes) |
-| `sandbox.k8s.warm_pool` | `COGNITION_K8S_SANDBOX_WARM_POOL` | (none) | SandboxWarmPool CR name (reserved, not yet implemented) |
+| `server.k8s_sandbox_template` | `COGNITION_K8S_SANDBOX_TEMPLATE` | `cognition-sandbox` | SandboxTemplate CR name defining the sandbox pod spec |
+| `server.k8s_sandbox_namespace` | `COGNITION_K8S_SANDBOX_NAMESPACE` | `default` | Kubernetes namespace for sandbox CRs |
+| `server.k8s_sandbox_router_url` | `COGNITION_K8S_SANDBOX_ROUTER_URL` | `http://sandbox-router-svc.default.svc.cluster.local:8080` | sandbox-router service URL |
+| `server.k8s_sandbox_ttl` | `COGNITION_K8S_SANDBOX_TTL` | `3600` | Auto-cleanup after N seconds (safety net for abandoned sandboxes) |
+| `server.k8s_sandbox_warm_pool` | `COGNITION_K8S_SANDBOX_WARM_POOL` | (none) | SandboxWarmPool CR name (reserved, not yet implemented) |
 
 See [Kubernetes Sandbox](../concepts/sandboxes/kubernetes/index.md) for
 architecture, prerequisites, and deployment details.
 
-### AWS Lambda MicroVM settings (when `sandbox.backend = aws_lambda_microvm`)
+### AWS Lambda MicroVM settings (when `server.sandbox_backend = aws_lambda_microvm`)
 
 | YAML key | Environment variable | Default | Description |
 |---|---|---|---|
@@ -497,7 +497,7 @@ for the end-to-end setup flow and Terraform example.
 
 ## Observability
 
-!!! note "v0.13 implementation note"
+!!! note "Tracing design"
 
     The `COGNITION_OTLP_ENDPOINT`, trace detail/content, and OTLP metric export
     settings below are part of the accepted curated tracing plan in
@@ -506,17 +506,17 @@ for the end-to-end setup flow and Terraform example.
 
 | YAML key | Environment variable | Default | Description |
 |---|---|---|---|
-| `observability.otel_enabled` | `COGNITION_TRACING_ENABLED` | `false` | Enable OpenTelemetry tracing. `COGNITION_OTEL_ENABLED` remains a compatibility alias. |
+| — | `COGNITION_TRACING_ENABLED` | `false` | Enable OpenTelemetry tracing. `COGNITION_OTEL_ENABLED` remains a compatibility alias. |
 | `observability.otel_endpoint` | `COGNITION_OTLP_ENDPOINT` | `null` | Canonical OTLP collector URL. `COGNITION_OTEL_ENDPOINT` remains a compatibility alias. |
-| `observability.otel_max_export_bytes` | `COGNITION_OTLP_MAX_EXPORT_BYTES` | `3670016` | Maximum encoded OTLP trace export request size. Default is 3.5 MiB, below the common 4 MiB collector gRPC limit. `COGNITION_OTEL_MAX_EXPORT_BYTES` remains a compatibility alias. |
-| `observability.otlp_queue_size` | `COGNITION_OTLP_QUEUE_SIZE` | `2048` | Maximum queued trace spans for bounded OTLP export |
-| `observability.otlp_export_timeout_ms` | `COGNITION_OTLP_EXPORT_TIMEOUT_MS` | `30000` | Per-attempt OTLP trace export timeout in milliseconds |
-| `observability.otlp_metric_export_interval_ms` | `COGNITION_OTLP_METRIC_EXPORT_INTERVAL_MS` | `60000` | OTLP metric export interval |
-| `observability.trace_sample_ratio` | `COGNITION_TRACE_SAMPLE_RATIO` | `0.10` | Parent-based root trace sample ratio for normal runs |
-| `observability.trace_detail` | `COGNITION_TRACE_DETAIL` | `standard` | `standard` or `debug` span detail profile |
+| — | `COGNITION_OTLP_MAX_EXPORT_BYTES` | `3670016` | Maximum encoded OTLP trace export request size. Default is 3.5 MiB, below the common 4 MiB collector gRPC limit. `COGNITION_OTEL_MAX_EXPORT_BYTES` remains a compatibility alias. |
+| `server.otlp_queue_size` | `COGNITION_OTLP_QUEUE_SIZE` | `2048` | Maximum queued trace spans for bounded OTLP export |
+| `server.otlp_export_timeout_ms` | `COGNITION_OTLP_EXPORT_TIMEOUT_MS` | `30000` | Per-attempt OTLP trace export timeout in milliseconds |
+| `server.otlp_metric_export_interval_ms` | `COGNITION_OTLP_METRIC_EXPORT_INTERVAL_MS` | `60000` | OTLP metric export interval |
+| `server.trace_sample_ratio` | `COGNITION_TRACE_SAMPLE_RATIO` | `0.10` | Parent-based root trace sample ratio for normal runs |
+| `server.trace_detail` | `COGNITION_TRACE_DETAIL` | `standard` | `standard` or `debug` span detail profile |
 | `observability.metrics_enabled` | `COGNITION_METRICS_ENABLED` | `true` | Enable the Prometheus metrics endpoint independently from tracing |
 | `observability.metrics_port` | `COGNITION_METRICS_PORT` | `9090` | Prometheus metrics scrape port |
-| `observability.log_format` | `COGNITION_LOG_FORMAT` | `json` | Structured log renderer: `json` or `console` |
+| `server.log_format` | `COGNITION_LOG_FORMAT` | `json` | Structured log renderer: `json` or `console` |
 
 ---
 
@@ -554,12 +554,14 @@ Collector, not as a Cognition runtime setting. Configure the Collector's
 
 ## CORS
 
-| YAML key | Environment variable | Default | Description |
-|---|---|---|---|
-| `cors.origins` | `COGNITION_CORS_ORIGINS` | `["*"]` | Allowed origins (JSON array or comma-separated) |
-| `cors.methods` | `COGNITION_CORS_METHODS` | `["*"]` | Allowed HTTP methods |
-| `cors.headers` | `COGNITION_CORS_HEADERS` | `["*"]` | Allowed request headers |
-| `cors.allow_credentials` | `COGNITION_CORS_ALLOW_CREDENTIALS` | `false` | Allow cookies and credentials |
+| Environment variable | Default | Description |
+| --- | --- | --- |
+| `COGNITION_CORS_ORIGINS` | `["http://localhost:3000","http://localhost:8080"]` | Allowed browser origins |
+| `COGNITION_CORS_CREDENTIALS` | `true` | Allow credentials for configured origins |
+
+The server permits GET, POST, PUT, DELETE and PATCH and explicitly allows
+`Content-Type` and `Authorization` headers. Keep scope headers under trusted
+ingress control.
 
 ---
 
@@ -567,9 +569,8 @@ Collector, not as a Cognition runtime setting. Configure the Collector's
 
 | YAML key | Environment variable | Default | Description |
 |---|---|---|---|
-| `security.protected_paths` | `COGNITION_PROTECTED_PATHS` | `[".cognition/"]` | Paths the agent cannot write to |
-| `security.blocked_tools` | `COGNITION_BLOCKED_TOOLS` | `[]` | Deployment-wide tool names no agent can invoke; merged with per-agent `blocked_tools` and enforced by `ToolSecurityMiddleware` |
-| `security.a2a_enabled` | `COGNITION_A2A_ENABLED` | `true` | Enable/disable the A2A protocol adapter (`/.well-known/agent-card.json` + `/a2a/{agent_name}`) |
+| `server.blocked_tools` | `COGNITION_BLOCKED_TOOLS` | `[]` | Deployment-wide tool names no agent can invoke; merged with per-agent `blocked_tools` and enforced by `ToolSecurityMiddleware` |
+| `server.a2a_enabled` | `COGNITION_A2A_ENABLED` | `true` | Enable/disable the A2A protocol adapter (`/.well-known/agent-card.json` + `/a2a/{agent_name}`) |
 | — | `COGNITION_A2A_MAX_RAW_PART_BYTES` | `10485760` | Maximum decoded size of one inbound A2A `raw` Part; oversized Parts are rejected before a model run starts |
 | — | `COGNITION_A2A_SECURITY_SCHEMES` | `{}` | Canonical A2A ProtoJSON map of public authentication scheme names to `SecurityScheme` objects |
 | — | `COGNITION_A2A_SECURITY_REQUIREMENTS` | `[]` | Canonical A2A ProtoJSON array of `SecurityRequirement` objects applied to every generated card |
@@ -595,8 +596,8 @@ the host's tenant, membership, role, or entitlement model.
 
 | YAML key | Environment variable | Default | Description |
 |---|---|---|---|
-| `scoping.enabled` | `COGNITION_SCOPING_ENABLED` | `false` | Enable scope header enforcement |
-| `scoping.scope_keys` | `COGNITION_SCOPE_KEYS` | `["user"]` | Required scope key names (builder-defined; each key requires a matching `X-Cognition-Scope-{key}` header) |
+| `server.scoping_enabled` | `COGNITION_SCOPING_ENABLED` | `false` | Enable scope header enforcement |
+| `server.scope_keys` | `COGNITION_SCOPE_KEYS` | `["user"]` | Required scope key names (builder-defined; each key requires a matching `X-Cognition-Scope-{key}` header) |
 
 ---
 
@@ -607,54 +608,54 @@ settings are documented in [Configure and Invoke an A2A Agent](a2a.md#durability
 They use the `COGNITION_A2A_*` namespace and do not alter agent-level Agent Card
 configuration under `AgentDefinition.a2a`.
 
+### Outbound A2A
+
+[Delegating to a peer](a2a.md#delegate-a-task-to-a-peer) is independent of
+inbound Agent Card publication. Enable only the capabilities your deployment
+uses and keep workload credentials out of Agent definitions.
+
+| Environment variable | Default | Effect |
+| --- | --- | --- |
+| `COGNITION_OUTBOUND_A2A_ENABLED` | `false` | Enable peer invocation for runs with a bound peer. |
+| `COGNITION_OUTBOUND_A2A_GATEWAY_URL` | unset | Route outbound requests through a deployment gateway. |
+| `COGNITION_OUTBOUND_A2A_WORKLOAD_TOKEN_FILE` | unset | Read the gateway bearer token from a mounted file. A configured file must be readable and nonempty. |
+| `COGNITION_OUTBOUND_A2A_WORKLOAD_TOKEN` | unset | Supply a gateway bearer token when no file is configured. |
+| `COGNITION_OUTBOUND_A2A_MIDDLEWARE` | unset | Select an installed `cognition.outbound_peer` [middleware entry point](a2a.md#authenticated-outbound-peer-discovery). |
+| `COGNITION_OUTBOUND_A2A_PEER_IDEMPOTENT_MESSAGE_ID` | `false` | Permit explicit retries only if every reachable peer guarantees deduplication by `messageId`. |
+
+---
+
 ## SSE Streaming
 
-| YAML key | Environment variable | Default | Description |
-|---|---|---|---|
-| `sse.retry_interval` | `COGNITION_SSE_RETRY_INTERVAL` | `3000` | Reconnection hint sent to clients (ms) |
-| `sse.heartbeat_interval` | `COGNITION_SSE_HEARTBEAT_INTERVAL` | `15.0` | Heartbeat comment interval (seconds) |
-| `sse.buffer_size` | `COGNITION_SSE_BUFFER_SIZE` | `100` | Event buffer size for reconnection replay |
+`COGNITION_SSE_HEARTBEAT_INTERVAL_SECONDS` sets the native stream heartbeat
+interval (default 15 seconds). The stream uses a 3000 ms retry hint and
+buffers up to 100 events in memory. See [run replay](api-reference.md#runs-and-events)
+for durable recovery.
 
 ---
 
 ## Agent Defaults
 
-These settings configure the default agent behaviour when no `AgentDefinition` overrides them.
+Read or patch [scoped Agent defaults](api-reference.md#scoped-defaults)
+for memory paths, subagents, approvals, permissions, response format and
+context limits. Each session still requires a provisioned Agent.
 
-| YAML key | Description |
-|---|---|
-| `agent.memory` | List of file paths injected into the system prompt (e.g. `["AGENTS.md"]`) |
-| `agent.subagents` | List of subagent definitions |
-| `agent.interrupt_on` | Map of tool names to `true`/`false` for human-in-the-loop confirmation |
-| `agent.middleware` | List of middleware names or `{name: ..., **kwargs}` dicts |
-| `agent.sandbox_profile` | Default Lambda MicroVM sandbox profile for the file-defined default agent |
-| `agent.sandbox_execution_role_arn` | Trusted IAM execution role ARN for the file-defined default agent sandbox |
-
-Per-agent runtime config can also set `config.excluded_tools` and `config.blocked_tools`. File-based agent definitions place those values under `config:`; the `/agents` API accepts the same policies as top-level fields and returns them under `config`.
-
-There is no global `excluded_tools` setting in v0.10.4. Use per-agent exclusions when one agent should have a narrower tool surface than another.
-
-**Upstream middleware names** (usable in `agent.middleware`):
-
-| Name | Parameters | Description |
-|---|---|---|
-| `tool_retry` | `max_retries`, `backoff_factor` | Exponential backoff on tool failure |
-| `tool_call_limit` | `run_limit`, `thread_limit`, `per_tool_limits` | Per-tool and global call ceilings |
-| `pii` | `pii_types`, `strategy` | Detect and redact PII (email, phone, credit card, IP, SSN) |
-| `human_in_the_loop` | `approve_tools` | Require human approval before specified tools execute |
+Use the Agent definition for tool policy. In files, put `excluded_tools`
+and `blocked_tools` under `config`. The [Agents API](api-reference.md#agents)
+accepts these fields at the top level and returns them under `config`.
+Use the [middleware guide](extending-agents.md#5-middleware) for supported
+declarative options.
 
 ### Provider and Model Resolution Hierarchy
 
-Provider and model selection follow a strict priority chain (highest to lowest):
+See [runtime selection precedence](#runtime-selection-precedence) for model
+selection. When the resolver receives `provider_id`, it checks the visible registry first.
+When no row exists, a matching deployment binding with exactly one model can
+supply the target.
 
-1. **`SessionConfig.provider_id`** — exact `ProviderConfig` lookup by ID from ConfigRegistry  
-2. **`SessionConfig.provider` + `SessionConfig.model`** — direct per-session override  
-3. **`AgentDefinition.config.provider` + `.model`** — per-agent definition override  
-4. **First enabled `ProviderConfig` from ConfigRegistry** — sorted by `priority` (ascending)
-
-`recursion_limit` and `temperature` follow the same chain: session > agent definition > ConfigRegistry default.
-
-If no provider is found at any tier, `LLMProviderConfigError` is raised with an actionable message — there is no silent fallback.
+The session's `recursion_limit` overrides the Agent value. For `temperature`
+and `max_tokens`, the resolver prefers an explicit Agent value, then the
+session value.
 
 ---
 
@@ -729,13 +730,12 @@ Content-Type: application/json
 {"code":"...","state":"..."}
 ```
 
-The code is deliberately accepted only in the POST body, not a Cognition URL,
-so it is not exposed through normal access-log query strings. Pending PKCE
-transactions are expiry-bounded process memory; tokens and dynamically
-registered client secrets are encrypted in the configured database. Builders
-running multiple Cognition replicas must keep the three short-lived handoff
-operations for a flow on the initiating replica. Normal authenticated MCP use
-does not require affinity because token state is durable and shared.
+Relay the code in the POST body to keep it out of Cognition's URL logs.
+With a shared SQL store, another replica can process the expiring handoff.
+Configure the same encryption key, redirect URI and MCP grants on each
+replica. The callback consumes the state once in the initiating scope.
+If the outcome is `exchange_uncertain`, let the handoff expire and start a
+fresh authorization. See [database and session recovery](deployment.md#database-and-session-recovery).
 
 ---
 
@@ -752,136 +752,62 @@ Cognition integrates with [models.dev](https://models.dev) to provide enriched m
 
 ## Example: Development Setup
 
-```yaml
-# .cognition/config.yaml
-server:
-  host: 127.0.0.1
-  port: 8000
-  log_level: debug
+The [quick start](getting-started.md) shows the provider seed and matching
+binding. For a trusted local process, these settings keep runtime state in
+a SQLite file.
 
-llm:
-  - provider: openai
-    model: gpt-4o
-
-persistence:
-  backend: sqlite
-  uri: .cognition/state.db
-
-agent:
-  memory:
-    - "AGENTS.md"
-```
-
-```bash
-# .env — API keys are set via env vars; the config.yaml llm: section seeds the ConfigRegistry
-OPENAI_API_KEY=sk-...
+```sh
+export COGNITION_HOST=127.0.0.1
+export COGNITION_PERSISTENCE_BACKEND=sqlite
+export COGNITION_PERSISTENCE_URI=.cognition/state.db
+export COGNITION_SANDBOX_BACKEND=local
+export COGNITION_ALLOW_UNSAFE_LOCAL_EXECUTION=true
 ```
 
 ## Example: Production Setup
 
-```yaml
-# .cognition/config.yaml
-server:
-  host: 0.0.0.0
-  port: 8000
-  log_level: info
+This fragment assumes a host with Docker access and a prebuilt
+[sandbox image](deployment.md#step-1-choose-the-execution-backend).
+Supply `COGNITION_PERSISTENCE_URI` through your deployment secret store.
+Configure the [durable file backend](#durable-storage) separately for
+shared storage.
 
-llm:
-  - provider: bedrock
-    model: anthropic.claude-3-sonnet-20240229-v1:0
-    region: us-east-1
-
-  - provider: anthropic
-    model: claude-sonnet-4-20250514
-
-persistence:
-  backend: postgres
-
-sandbox:
-  backend: docker
-  docker_network: none
-  docker_memory_limit: 1g
-  docker_cpu_limit: 2.0
-
-observability:
-  otel_enabled: true
-  otel_endpoint: http://otel-collector:4317
-  metrics_port: 9090
-
-mlflow:
-  enabled: true
-  tracking_uri: http://mlflow:5000
-
-scoping:
-  enabled: true
-  scope_keys:
-    - "user"
-    - "project"
-
-# A2A is auto-mounted when enabled. Unauthenticated deployments need no extra config.
-# Expose agents via A2A by setting a2a.exposed: true on their definition.
-# Set COGNITION_A2A_ENABLED=false to disable the A2A protocol surface entirely.
-# Gateway-protected deployments can publish authentication discovery through
-# COGNITION_A2A_SECURITY_SCHEMES and COGNITION_A2A_SECURITY_REQUIREMENTS.
-
-rate_limit:
-  per_minute: 120
-  burst: 20
-```
-
-```bash
-# .env — secrets only; the config.yaml llm: section seeds the ConfigRegistry on first startup
-AWS_REGION=us-east-1
-AWS_ACCESS_KEY_ID=AKIA...
-AWS_SECRET_ACCESS_KEY=...
-ANTHROPIC_API_KEY=sk-ant-...
-COGNITION_PERSISTENCE_URI=postgresql://cognition:secret@postgres:5432/cognition
+```sh
+export COGNITION_PERSISTENCE_BACKEND=postgres
+export COGNITION_SANDBOX_BACKEND=docker
+export COGNITION_DOCKER_NETWORK=none
+export COGNITION_DOCKER_MEMORY_LIMIT=1g
+export COGNITION_DOCKER_CPU_LIMIT=2.0
+export COGNITION_SCOPING_ENABLED=true
+export COGNITION_SCOPE_KEYS='["user","project"]'
+export COGNITION_RATE_LIMIT_PER_MINUTE=120
+export COGNITION_RATE_LIMIT_BURST=20
 ```
 
 ## Example: Kubernetes Sandbox Setup
 
-```yaml
-# .cognition/config.yaml
-server:
-  host: 0.0.0.0
-  port: 8000
+For Kubernetes, replace the Docker settings with the following values.
+Use the namespace and router address from your
+[Kubernetes deployment](deployment.md#kubernetes-sandbox-backend).
 
-llm:
-  - provider: openai_compatible
-    model: google/gemini-3-flash-preview
-    base_url: https://openrouter.ai/api/v1
-
-persistence:
-  backend: postgres
-
-sandbox:
-  backend: kubernetes
-  k8s:
-    template: cognition-sandbox
-    namespace: cognition
-    router_url: http://sandbox-router-svc.cognition.svc.cluster.local:8080
-    ttl: 3600
-
-scoping:
-  enabled: true
-  scope_keys:
-    - "user"
-```
-
-```bash
-# .env
-COGNITION_OPENAI_COMPATIBLE_API_KEY=sk-or-v1-...
-COGNITION_PERSISTENCE_URI=postgresql+asyncpg://cognition:secret@cognition-db-rw:5432/cognition
+```sh
+export COGNITION_SANDBOX_BACKEND=kubernetes
+export COGNITION_K8S_SANDBOX_TEMPLATE=cognition-sandbox
+export COGNITION_K8S_SANDBOX_NAMESPACE=cognition
+export COGNITION_K8S_SANDBOX_ROUTER_URL=http://sandbox-router-svc.cognition.svc.cluster.local:8080
+export COGNITION_K8S_SANDBOX_TTL=3600
 ```
 
 ---
 
 ## Runtime Configuration Changes
 
-LLM provider and agent configuration is now managed via the **ConfigRegistry API** (`POST/PATCH/DELETE /models/providers`), not the `PATCH /config` endpoint. Changes made through the ConfigRegistry are hot-reloaded and always take precedence over config.yaml seed values.
+| What changes | How to apply or undo the change |
+| --- | --- |
+| Provider records and Agent definitions | Use the [models](api-reference.md#models) and [Agents](api-reference.md#agents) endpoints in the intended scope. Restore previous values through the same APIs. |
+| Shared defaults within one scope | Read or patch [provider and Agent defaults](api-reference.md#scoped-defaults). Save the previous values before applying a change. |
+| Bindings, rate limits, observability or storage | Deploy the desired configuration and restart the service. Roll back by restoring the prior deployment configuration. |
 
-The `PATCH /config` endpoint is restricted to **infrastructure settings only**:
-
-**Allowed paths:** `rate_limit.per_minute`, `rate_limit.burst`, `observability.otel_enabled`, `observability.otel_max_export_bytes`, `observability.otlp_queue_size`, `observability.otlp_export_timeout_ms`, `observability.otlp_metric_export_interval_ms` (proposed), `observability.trace_sample_ratio`, `observability.trace_detail` (proposed), `observability.metrics_enabled`, `observability.metrics_port`, `observability.otel_endpoint`, `observability.log_format`.
-
-Changes are persisted to `.cognition/config.yaml` and a backup is created at `.cognition/config.yaml.backup`. Roll back with `POST /config/rollback`.
+`GET /config` provides a read-only overview. The API has no deployment file
+editor or backup restoration endpoint. Runs already in progress retain their
+pinned configuration.
