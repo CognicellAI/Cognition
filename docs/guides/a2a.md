@@ -215,11 +215,18 @@ not patched. Transport selection is driven by the deterministic fixture's Agent
 Card, as recommended by the TCK, instead of forcing a transport on the command
 line.
 
-Pull requests run the applicable `MUST` suite. Pre-release and release
-workflows run the full suite. These results are non-blocking
-compatibility disclosures: reports show users where Cognition aligns or
-diverges, while TCK findings do not prevent a release. Failure to produce a
-valid report remains a CI failure.
+CI runs the `MUST` suite on ordinary pull requests and the full suite on
+PRs from `release/*`, pre-release checks and releases. The fixture uses
+Cognition's Python 3.12 environment. The official TCK runs in a separate
+Python 3.15 environment with its upstream lockfile. This change leaves
+Cognition's supported runtime versions unchanged.
+
+The GitHub summary and the release archive separate passed, failed, skipped,
+untested and manual requirements. The TCK counts untested requirements in
+the automated score and excludes skipped and manual checks. A successful run
+can therefore score below 100%. Compare scores only for the same suite and
+scoring rules. Review the listed manual checks against the target deployment.
+Compatibility findings are advisory. Missing or invalid evidence fails CI.
 
 Each failed requirement receives a Cognition assessment in the manifest and
 explanation. A finding is classified as an upstream harness defect only for an
@@ -262,6 +269,91 @@ values for its parameters. Cognition advertises each as optional. Reading the
 card requires no extension negotiation. Request handlers and authentication
 retain their existing behavior. Omit the list or pass an empty list to remove
 these declarations when replacing the agent's A2A configuration.
+
+## Delegate a task to a peer
+
+Enable `COGNITION_OUTBOUND_A2A_ENABLED=true` and configure a verified
+`api_client_id` scope key. For this example, the trusted gateway maps the
+caller to `report-service`. Restrict network egress to approved peer origins
+or use `COGNITION_OUTBOUND_A2A_GATEWAY_URL` to enforce destination policy.
+Add the following to the document Agent configuration.
+
+```yaml
+a2a:
+  exposed: true
+  outbound_peer:
+    enabled: true
+    allowed_api_clients: [report-service]
+```
+
+Omitting `allowed_api_clients` allows any caller already authorized for the
+Agent. An empty list denies everyone. Blocking or excluding `a2a_peer_send`
+also removes the extension from discovery. The operator switch, Agent grant
+and caller permission must still apply on continuation.
+
+Send the following request to `/a2a/document-agent` with the headers from
+step 5 and `A2A-Extensions: https://cognicellai.com/extensions/outbound-peer/v1`.
+Use your own reachable peer URL. The host binds the destination to the task.
+The model chooses the message content.
+
+```json
+{
+  "jsonrpc": "2.0", "id": "start", "method": "SendMessage",
+  "params": {"message": {
+    "messageId": "report-1", "role": "ROLE_USER",
+    "metadata": {
+      "https://cognicellai.com/extensions/outbound-peer/v1": {
+        "url": "https://reports.example.com/a2a"
+      }
+    },
+    "parts": [{"text": "Use a2a_peer_send to request the quarterly report."}]
+  }}
+}
+```
+
+Read `result.task.status`. If the state is `TASK_STATE_AUTH_REQUIRED`,
+complete approval at the peer, then send a new message to the same local
+Agent. Substitute the returned `result.task.id` and `result.task.contextId`.
+Use a new message ID for each new answer.
+
+```json
+{
+  "jsonrpc": "2.0", "id": "resume", "method": "SendMessage",
+  "params": {"message": {
+    "messageId": "report-2", "role": "ROLE_USER",
+    "taskId": "local-task-id", "contextId": "local-context-id",
+    "parts": [{"text": "Check approval"}]
+  }}
+}
+```
+
+Authorization continuations poll the original peer task. For
+`TASK_STATE_INPUT_REQUIRED`, read the status message before responding.
+
+| Status message | Action |
+| --- | --- |
+| Peer requires input | Reply with the answer. Cognition forwards it to the peer task with a new, stable message ID. |
+| Peer is still working | Continue the same local task to refresh its state after the polling budget expires. |
+| Delivery is uncertain | Check the peer before taking another action. A continuation can check an existing peer task. Without a task ID, reconcile externally and cancel the local task, or use the explicit retry described below when offered. |
+
+To inspect the final result, send `GetTask` with `params.id` set to the local
+task ID. Read `result.status.state` and `result.artifacts`. Start unrelated
+work in another context while this one is paused. Canceling a local task
+does not undo a message already sent to a peer.
+
+Enable `COGNITION_OUTBOUND_A2A_PEER_IDEMPOTENT_MESSAGE_ID` only when every
+reachable peer guarantees deduplication. In that case, replying exactly
+`retry` after an uncertain initial send repeats the original message ID.
+An inbound metadata flag cannot grant this permission. Exact replays recover
+the stored result. Reusing the same tool call ID for different content or a
+different peer within one task fails. Task deletion and session retention
+remove the associated peer records.
+
+Embedded hosts supply a stable `task_id`, `session_id`, thread and scope in
+`CognitionContext`. Custom transports can implement `send_input` with the
+`send_message` arguments plus `external_task_id` and `external_context_id`.
+Without that method, a peer request for input returns an explicit unsupported
+tool result.
 
 ## Authenticated outbound peer discovery
 

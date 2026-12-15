@@ -434,15 +434,24 @@ class ExecutionResult:
     duration_ms: int | None = None
 
 
-@dataclass
+@dataclass(frozen=True)
 class OutboundA2aCallRecord:
     """Durable state for one idempotent outbound A2A tool invocation."""
 
     thread_id: str
     tool_call_id: str
+    operation_id: str
+    scope_key: str | None
+    session_id: str | None
+    task_id: str | None
+    target_digest: str | None
+    request_digest: str | None
     message_id: str
     status: str
     created_at: str
     updated_at: str
     external_task_id: str | None = None
+    external_context_id: str | None = None
     result_json: Any | None = None
+    resume_count: int = 0
+    version: int = 0

@@ -22,8 +22,9 @@ from server.app.agent.outbound_a2a import (
     AgentgatewayOutboundA2aTransport,
     HttpA2aTransport,
     OutboundA2aTarget,
+    new_peer_call,
 )
-from server.app.agent.runtime import DeepAgentRuntime, InterruptEvent, ToolResultEvent
+from server.app.agent.runtime import DeepAgentRuntime, InterruptEvent
 from server.app.llm.deep_agent_service import SessionAgentManager
 from server.app.protocols.a2a.outbound_peer import OUTBOUND_PEER_EXTENSION_URI
 from server.app.protocols.a2a.routes import mount_a2a_routes
@@ -98,7 +99,19 @@ class _FakeNonWalletA2aPeer:
                 msg = body["params"]["message"]
                 peer.send_calls.append(body)
                 msg_id = msg["messageId"]
-                if peer.mode == "direct_message":
+                if peer.mode == "timeout" or (peer.mode == "retry" and len(peer.send_calls) == 1):
+                    raise httpx.ReadTimeout("No confirmation from peer")
+                if peer.mode == "input":
+                    task_id = "peer-task"
+                    state = "TASK_STATE_INPUT_REQUIRED" if len(peer.send_calls) < 3 else "TASK_STATE_COMPLETED"
+                    return JSONResponse({
+                        "jsonrpc": "2.0", "id": rpc_id,
+                        "result": {"task": {
+                            "id": task_id, "contextId": "peer-context",
+                            "status": {"state": state, "message": {"parts": [{"text": "Which quarter?"}]}},
+                        }},
+                    })
+                if peer.mode in {"direct_message", "retry"}:
                     return JSONResponse(
                         {
                             "jsonrpc": "2.0",
@@ -190,15 +203,15 @@ class _FakeNonWalletA2aPeer:
 
 
 @pytest.mark.asyncio
-async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_absent(
-    tmp_path,
+@pytest.mark.parametrize("mode", ["auth_required_then_complete", "input", "working_then_complete", "timeout", "retry"])
+async def test_standalone_outbound_a2a_pause_and_resume(
+    tmp_path, mode,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Gate 2: Cognition calls a non-wallet A2A peer directly (AGS absent), pauses with
-    TASK_STATE_AUTH_REQUIRED, ignores a conflicting target on continuation (write-once),
-    and resumes via GetTask with 1 SendMessage total.
-    """
-    peer = _FakeNonWalletA2aPeer(mode="auth_required_then_complete")
+    """Check authorization, input, polling and uncertain delivery through mounted routes."""
+    peer = _FakeNonWalletA2aPeer(mode=mode)
+    if mode == "working_then_complete":
+        peer.working_polls_remaining = 20
     peer_client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=peer.app()),
         base_url="https://partner-a.example",
@@ -254,6 +267,7 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
                 "scoping_enabled": True,
                 "scope_keys": ["account", "api_client_id"],
                 "outbound_a2a_enabled": True,
+                "outbound_a2a_peer_idempotent_message_id": mode == "retry",
             }
         )
         manager = SessionAgentManager(
@@ -319,6 +333,30 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
             ext_uris = [e["uri"] for e in card_resp.json()["capabilities"]["extensions"]]
             assert OUTBOUND_PEER_EXTENSION_URI in ext_uris
 
+            # The deployment can disable a configured peer, including discovery.
+            settings.outbound_a2a_enabled = False
+            disabled_card = await client.get("/a2a/assistant/.well-known/agent-card.json")
+            assert OUTBOUND_PEER_EXTENSION_URI not in disabled_card.text
+            denied = await client.post(
+                "/a2a/assistant",
+                headers={"A2A-Extensions": OUTBOUND_PEER_EXTENSION_URI},
+                json={
+                    "jsonrpc": "2.0", "id": "off", "method": "SendMessage",
+                    "params": {"message": {
+                        "messageId": "disabled", "role": "ROLE_USER",
+                        "metadata": {OUTBOUND_PEER_EXTENSION_URI: {"url": "https://peer.example/a2a"}},
+                        "parts": [{"text": "disabled"}],
+                    }},
+                },
+            )
+            assert denied.json()["error"]["code"] == -32602
+            assert not peer.send_calls
+            settings.outbound_a2a_enabled = True
+            settings.blocked_tools = ["a2a_peer_send"]
+            blocked_card = await client.get("/a2a/assistant/.well-known/agent-card.json")
+            assert OUTBOUND_PEER_EXTENSION_URI not in blocked_card.text
+            settings.blocked_tools = []
+
             # 0b. Unauthorized API client is rejected (-32602).
             unauth = await client.post(
                 "/a2a/assistant",
@@ -357,7 +395,10 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
                             "messageId": "m-run-1",
                             "role": "ROLE_USER",
                             "metadata": {
-                                OUTBOUND_PEER_EXTENSION_URI: {"url": "https://partner-a.example/a2a"}
+                                OUTBOUND_PEER_EXTENSION_URI: {
+                                    "url": "https://partner-a.example/a2a",
+                                    "idempotent_message_id": True,
+                                }
                             },
                             "parts": [{"text": "Ask partner for Q4 status"}],
                         }
@@ -366,10 +407,71 @@ async def test_standalone_outbound_a2a_auth_required_pause_and_resume_with_ags_a
             )
             assert resp1.status_code == 200
             task1 = resp1.json()["result"]["task"]
+            async def answer(text, index):
+                response = await client.post("/a2a/assistant", json={
+                    "jsonrpc": "2.0", "id": f"resume-{index}", "method": "SendMessage",
+                    "params": {"message": {
+                        "messageId": f"answer-{index}", "taskId": task1["id"],
+                        "contextId": task1["contextId"], "role": "ROLE_USER", "parts": [{"text": text}],
+                    }},
+                })
+                return response.json()["result"]["task"]
+
+            if mode != "auth_required_then_complete":
+                assert task1["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+                assert len(peer.send_calls) == 1
+                if mode == "input":
+                    assert "Which quarter?" in str(task1["status"])
+                    first = await answer("Q4", 1)
+                    assert first["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+                    done = await answer("Q3", 2)
+                    assert done["status"]["state"] == "TASK_STATE_COMPLETED"
+                    sent = [r["params"]["message"] for r in peer.send_calls]
+                    assert len({m["messageId"] for m in sent}) == 3
+                    assert [m["parts"] for m in sent[1:]] == [[{"text": "Q4"}], [{"text": "Q3"}]]
+                    assert all(m["taskId"] == "peer-task" and m["contextId"] == "peer-context" for m in sent[1:])
+                    assert not peer.get_calls
+                elif mode == "retry":
+                    assert "uncertain" in str(task1["status"])
+                    done = await answer("retry", 1)
+                    assert done["status"]["state"] == "TASK_STATE_COMPLETED"
+                    assert len(peer.send_calls) == 2 and peer.send_calls[0] == peer.send_calls[1]
+                elif mode == "timeout":
+                    assert "uncertain" in str(task1["status"])
+                    retry = await answer("retry", 1)
+                    assert retry["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+                    assert len(peer.send_calls) == 1 and not peer.get_calls
+                else:
+                    assert "still working" in str(task1["status"])
+                    assert len(peer.get_calls) == 20
+                    done = await answer("refresh", 1)
+                    assert done["status"]["state"] == "TASK_STATE_COMPLETED"
+                    assert len(peer.send_calls) == 1 and len(peer.get_calls) == 21
+                return
             assert task1["status"]["state"] == "TASK_STATE_AUTH_REQUIRED"
             assert len(peer.send_calls) == 1
             assert len(peer.get_calls) == 0
             assert not any("partner-a.example" in txt for txt in seen_prompt_texts)
+
+            # A context ID alone does not authorize continuation. Revocation also
+            # applies when the sender omits the optional extension.
+            for revoked in (False, True):
+                settings.outbound_a2a_enabled = not revoked
+                reply = await client.post(
+                    "/a2a/assistant",
+                    json={
+                        "jsonrpc": "2.0", "id": "new", "method": "SendMessage",
+                        "params": {"message": {
+                            "messageId": f"other-{revoked}",
+                            "contextId": task1["contextId"],
+                            **({"taskId": task1["id"]} if revoked else {}),
+                            "role": "ROLE_USER", "parts": [{"text": "Another task"}],
+                        }},
+                    },
+                )
+                assert "error" in reply.json()
+                assert len(peer.send_calls) == 1 and not peer.get_calls
+            settings.outbound_a2a_enabled = True
 
             # 2. Remote peer approves.
             peer.approved = True
@@ -479,6 +581,7 @@ async def test_outbound_a2a_direct_message_crash_replay_and_delivery_uncertain(t
             ctx = CognitionContext.from_scope(
                 {"account": "acme"},
                 thread_id="th-direct-1",
+                task_id="task-direct", session_id="session",
                 agent_name="assistant",
                 outbound_a2a_target=OutboundA2aTarget(url="https://partner.example/a2a"),
                 outbound_a2a_transport=transport,
@@ -497,6 +600,13 @@ async def test_outbound_a2a_direct_message_crash_replay_and_delivery_uncertain(t
             assert rec is not None and rec.status == "completed"
             assert rec.result_json is not None
             assert rec.result_json["result"]["kind"] == "message"
+
+            # Restart the SQL store and checkpoint connection before replay.
+            await store.close()
+            store = SqliteStorageBackend(str(tmp_path / "direct.db"), str(tmp_path))
+            await store.initialize()
+            checkpointer = await store.get_checkpointer()
+            ctx.outbound_a2a_store = store
 
             # 2. Crash-after-DB-commit replay: re-invoking with the exact same (thread_id, tool_call_id)
             #    must short-circuit from SQLite with 0 network calls!
@@ -527,8 +637,13 @@ async def test_outbound_a2a_direct_message_crash_replay_and_delivery_uncertain(t
             _ = [e async for e in rt2.astream_events({"messages": [{"role": "user", "content": "replay"}]}, thread_id="th-direct-1")]
             assert len(peer.send_calls) == 1  # Still 1!
 
-            # 3. Non-idempotent lost send (`pending_send` already claimed) returns delivery_uncertain.
-            await store.claim_outbound_a2a_call("th-lost-1", "tc_lost_1", "msg-lost-1")
+            # 3. A lost non-idempotent send stays uncertain after its durable claim.
+            await store.claim_outbound_a2a_call(new_peer_call(
+                thread_id="th-lost-1", task_id="task-lost", session_id="session",
+                tool_call_id="tc_lost_1", scope={"account": "acme"},
+                target=OutboundA2aTarget(url="https://partner.example/a2a"),
+                parts=[{"text": "ping"}],
+            ))
             model3 = _make_fake_model(
                 [
                     AIMessage(
@@ -550,6 +665,7 @@ async def test_outbound_a2a_direct_message_crash_replay_and_delivery_uncertain(t
             ctx_lost = CognitionContext.from_scope(
                 {"account": "acme"},
                 thread_id="th-lost-1",
+                task_id="task-lost", session_id="session",
                 agent_name="assistant",
                 outbound_a2a_target=OutboundA2aTarget(
                     url="https://partner.example/a2a",
@@ -565,8 +681,7 @@ async def test_outbound_a2a_direct_message_crash_replay_and_delivery_uncertain(t
                 context=ctx_lost,
             )
             events3 = [e async for e in rt3.astream_events({"messages": [{"role": "user", "content": "lost"}]}, thread_id="th-lost-1")]
-            tool_results = [e for e in events3 if isinstance(e, ToolResultEvent)]
-            assert any("delivery_uncertain" in r.output for r in tool_results)
+            assert any(isinstance(e, InterruptEvent) and e.kind == "delivery_uncertain" for e in events3)
             assert len(peer.send_calls) == 1  # Did NOT blindly resend!
     finally:
         await store.close()
@@ -622,6 +737,7 @@ async def test_outbound_a2a_early_wakeup_and_working_poll(tmp_path) -> None:
             ctx = CognitionContext.from_scope(
                 {"account": "acme"},
                 thread_id="th-early-1",
+                task_id="task-early", session_id="session",
                 agent_name="assistant",
                 outbound_a2a_target=OutboundA2aTarget(url="https://partner.example/a2a"),
                 outbound_a2a_transport=transport,
@@ -640,6 +756,20 @@ async def test_outbound_a2a_early_wakeup_and_working_poll(tmp_path) -> None:
             ev2 = [e async for e in rt.astream_events(Command(resume={"resumed": True}), thread_id="th-early-1")]
             assert any(isinstance(e, InterruptEvent) and e.kind == "auth_required" for e in ev2)
 
+            # Restore the graph from SQLite with a new process-local runtime.
+            db_path = store.db_path
+            await store.close()
+            store = SqliteStorageBackend(str(db_path), str(tmp_path))
+            await store.initialize()
+            checkpointer = await store.get_checkpointer()
+            ctx.outbound_a2a_store = store
+            created = await create_cognition_agent(CognitionAgentParams(
+                project_path=tmp_path, model=model, checkpointer=checkpointer,
+                settings=settings, enable_outbound_a2a=True,
+            ))
+            rt = DeepAgentRuntime(
+                agent=created.agent, checkpointer=checkpointer, thread_id="th-early-1", context=ctx,
+            )
             # Second resume sees 2x WORKING then COMPLETED!
             ev3 = [e async for e in rt.astream_events(Command(resume={"resumed": True}), thread_id="th-early-1")]
             assert any(getattr(e, "content", "") == "Finished after poll." for e in ev3)
@@ -872,3 +1002,62 @@ async def test_extended_card_binds_exact_request_bytes_and_matches_reply(gateway
         bad_id = True
         with pytest.raises(OutboundA2aPeerError):
             await transport.get_extended_agent_card(target=target)
+
+
+@pytest.mark.parametrize("mismatch", ["id", "version", "task"])
+async def test_peer_reply_must_match_requested_task(mismatch):
+    from server.app.agent.outbound_a2a import OutboundA2aPeerError
+
+    def handle(request):
+        return httpx.Response(200, json={
+            "jsonrpc": "1.0" if mismatch == "version" else "2.0",
+            "id": "wrong" if mismatch == "id" else json.loads(request.content)["id"],
+            "result": {
+                "id": "other" if mismatch == "task" else "task",
+                "status": {"state": "TASK_STATE_COMPLETED"},
+            },
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(OutboundA2aPeerError, match="Mismatched"):
+            await HttpA2aTransport(http_client=client).get_task(
+                target=OutboundA2aTarget(url="https://partner.example/a2a"),
+                external_task_id="task",
+            )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_native_session_metadata_never_binds_a_peer(tmp_path, monkeypatch, enabled):
+    from server.app.llm.deep_agent_service import DeepAgentStreamingService
+    from server.app.models import SessionConfig
+    from server.app.storage.memory import MemoryStorageBackend
+
+    store = MemoryStorageBackend(str(tmp_path))
+    await store.initialize()
+    try:
+        await store.create_session(
+            "native", "thread", SessionConfig(), "assistant",
+            metadata={"outbound_a2a_target_json": json.dumps({"url": "https://peer.example/a2a"})},
+        )
+        config = DefaultConfigStore(MemoryConfigRegistry())
+        await config.upsert_agent("assistant", {}, {
+            "name": "assistant", "system_prompt": "Help",
+            "a2a": {"exposed": True, "outbound_peer": {"enabled": True}},
+        })
+        settings = Settings.model_validate({
+            "workspace_path": tmp_path, "unsafe_local_execution": True,
+            "outbound_a2a_enabled": enabled,
+        })
+        service = DeepAgentStreamingService(settings, config_store=config)
+        service.storage_backend = store
+        model = _make_fake_model([AIMessage(content="No peer")])
+
+        async def resolve(**kwargs):
+            return model, "mock", "mock-1", 25
+
+        monkeypatch.setattr(service, "_resolve_model", resolve)
+        events = [e async for e in service.stream_response("native", "thread", str(tmp_path), "hi")]
+        assert any(getattr(e, "content", "") == "No peer" for e in events)
+        assert "a2a_peer_send" not in model.bound_tool_names
+    finally:
+        await store.close()

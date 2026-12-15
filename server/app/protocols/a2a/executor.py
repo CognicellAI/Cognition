@@ -248,6 +248,10 @@ class CognitionA2AExecutor(AgentExecutor):
             else:
                 if existing.context_id != context.context_id:
                     raise RuntimeTaskNotFoundError(context.task_id)
+                if existing.metadata.get("outbound_a2a_target") is not None:
+                    peer = self._a2a_config.outbound_peer
+                    if peer is None or not peer.allows(scope):
+                        raise InvalidParamsError(message="Outbound peer access is no longer allowed")
                 if outbound_target is not None and outbound_target != existing.metadata.get(
                     "outbound_a2a_target"
                 ):
@@ -589,6 +593,20 @@ class CognitionA2AExecutor(AgentExecutor):
                     reason = (
                         "Authorization required" if is_auth_required else "Human input required"
                     )
+                    if isinstance(event, InterruptEvent):
+                        if event.kind == "peer_input_required":
+                            question = event.args.get("question") or "Reply to continue"
+                            reason = f"Peer requires input. {question}"
+                        elif event.kind == "peer_working":
+                            reason = "Peer is still working. Continue this task to check again."
+                        elif event.kind == "delivery_uncertain":
+                            reason = "Peer delivery is uncertain. Verify the outcome before retrying."
+                            if event.args.get("external_task_id"):
+                                reason += " Continue to check the existing peer task."
+                            elif event.args.get("retry_allowed"):
+                                reason += " Reply with 'retry' to resend the original message ID."
+                            else:
+                                reason += " Automatic resend is disabled. Cancel after reconciliation."
                     _task, _run, _event = await self._runtime.transition(
                         execution.task,
                         execution.run,

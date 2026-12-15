@@ -137,6 +137,8 @@ def _stream_patches(mock_runtime: MagicMock, session: Any = None) -> tuple:
         if session.config.recursion_limit is not None:
             recursion_limit = session.config.recursion_limit
 
+    created = MagicMock()
+    created.agent.aget_state = AsyncMock(return_value=MagicMock(interrupts=()))
     mock_storage = MagicMock()
     mock_storage.get_session = AsyncMock(return_value=session)
     mock_storage.get_checkpointer = AsyncMock(return_value=MagicMock())
@@ -156,7 +158,7 @@ def _stream_patches(mock_runtime: MagicMock, session: Any = None) -> tuple:
         patch(
             "server.app.llm.deep_agent_service.create_cognition_agent",
             new_callable=AsyncMock,
-            return_value=MagicMock(),
+            return_value=created,
         ),
         patch(
             "server.app.storage.factory.create_storage_backend",
@@ -723,3 +725,25 @@ class TestExecutionTimeout:
         assert "0.01 second deadline" in timeout_events[0].message
         mock_runtime.abort.assert_awaited_once_with(session.thread_id)
         assert not any(isinstance(event, DoneEvent) for event in collected)
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_read_error_cannot_fall_through_to_new_execution() -> None:
+    """An unreadable checkpoint could hold a pending peer effect."""
+    from server.app.llm.deep_agent_service import DeepAgentStreamingService
+
+    session = _make_session()
+    runtime = _make_mock_runtime(TokenEvent(content="unexpected"), DoneEvent())
+    service = DeepAgentStreamingService(_make_settings())
+    store = MagicMock()
+    store.get_session = AsyncMock(return_value=session)
+    store.get_checkpointer = AsyncMock(return_value=MagicMock())
+    store.get_store = AsyncMock(return_value=MagicMock())
+    service.storage_backend = store
+    p1, p2, p3, p4 = _stream_patches(runtime, session)
+    with p1, p2, p3 as create_agent, p4:
+        create_agent.return_value.agent.aget_state.side_effect = OSError("checkpoint unavailable")
+        events = await _collect(service, session)
+    assert any(isinstance(e, ErrorEvent) and e.code == "STREAMING_ERROR" for e in events)
+    assert not any(isinstance(e, DoneEvent) for e in events)
+    runtime.astream_events.assert_not_called()

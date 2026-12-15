@@ -524,7 +524,16 @@ outbound_a2a_calls_table = Table(
     "outbound_a2a_calls",
     metadata,
     Column("thread_id", String(100), primary_key=True),
-    Column("tool_call_id", String(128), primary_key=True),
+    Column("operation_id", String(128), primary_key=True),
+    Column("tool_call_id", String(128), nullable=False),
+    Column("task_id", String(128)),
+    Column("session_id", String(128)),
+    Column("scope_key", String(64)),
+    Column("target_digest", String(64)),
+    Column("request_digest", String(64)),
+    Column("external_context_id", String(200)),
+    Column("resume_count", Integer, nullable=False, server_default="0"),
+    Column("version", Integer, nullable=False, server_default="0"),
     Column("message_id", String(128), nullable=False),
     Column("status", String(30), nullable=False),
     Column("external_task_id", String(200)),
@@ -543,6 +552,11 @@ outbound_a2a_calls_table = Table(
         onupdate=func.now(),
     ),
 )
+
+
+Index("idx_peer_session", outbound_a2a_calls_table.c.session_id, outbound_a2a_calls_table.c.scope_key)
+Index("idx_peer_task", outbound_a2a_calls_table.c.task_id, outbound_a2a_calls_table.c.scope_key)
+Index("idx_peer_call", outbound_a2a_calls_table.c.thread_id, outbound_a2a_calls_table.c.tool_call_id)
 
 
 async def create_all_tables(engine: AsyncEngine) -> None:

@@ -7,8 +7,8 @@ import hashlib
 import json
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from dataclasses import dataclass, replace
+from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import quote
 
 import httpx
@@ -18,7 +18,14 @@ from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
+from server.app.models import OutboundA2aCallRecord
+from server.app.storage.common import canonical_json_digest, effective_scope_key, now_utc_iso
+
 logger = structlog.get_logger(__name__)
+
+PEER_INTERRUPTS = frozenset(
+    {"auth_required", "peer_input_required", "peer_working", "delivery_uncertain"}
+)
 
 _OUTBOUND_A2A_NS = uuid.UUID("7f3b8c90-4f7a-4b88-9b7a-1c35d4d5a2a0")
 
@@ -95,7 +102,11 @@ def _normalize_task_state(raw_state: Any) -> str:
         "REJECTED",
     }:
         return "failed"
-    return "failed"
+    raise InvalidPeerResponseError("Unknown peer task state")
+
+
+class InvalidPeerResponseError(OutboundA2aPeerError):
+    """The response cannot establish the outcome of a specific operation."""
 
 
 def parse_a2a_jsonrpc_result(payload: dict[str, Any]) -> OutboundA2aResult:
@@ -108,7 +119,7 @@ def parse_a2a_jsonrpc_result(payload: dict[str, Any]) -> OutboundA2aResult:
 
     result = payload.get("result")
     if not isinstance(result, dict):
-        raise OutboundA2aPeerError("Invalid A2A JSON-RPC response: missing result object")
+        raise InvalidPeerResponseError("Invalid A2A JSON-RPC response: missing result object")
 
     # Direct Message response (no Task envelope)
     if (
@@ -127,12 +138,14 @@ def parse_a2a_jsonrpc_result(payload: dict[str, Any]) -> OutboundA2aResult:
     raw_task = result.get("task")
     task_obj = raw_task if isinstance(raw_task, dict) else result
     task_id = task_obj.get("id")
+    if not isinstance(task_id, str) or not task_id:
+        raise InvalidPeerResponseError("Peer task identity is missing")
     status_obj = task_obj.get("status")
     raw_state = status_obj.get("state") if isinstance(status_obj, dict) else None
     state = _normalize_task_state(raw_state)
     return OutboundA2aResult(
         state=state,
-        task_id=str(task_id) if task_id is not None else None,
+        task_id=task_id,
         result={"kind": "task", "task": task_obj},
         raw_response=payload,
     )
@@ -171,7 +184,79 @@ class _PeerCardTransport:
         response = await self._exchange(
             target, raw, agent_name=agent_name, run_id=run_id, effective_scope=effective_scope
         )
-        return parse_a2a_jsonrpc_result(response)
+        if response.get("jsonrpc") != "2.0" or response.get("id") != rpc["id"]:
+            raise InvalidPeerResponseError("Mismatched peer response")
+        result = parse_a2a_jsonrpc_result(response)
+        params = rpc["params"]
+        expected = params.get("id") or params.get("message", {}).get("taskId")
+        if expected and result.task_id != expected:
+            raise InvalidPeerResponseError("Mismatched peer task")
+        return result
+
+    async def send_message(
+        self,
+        *,
+        target: OutboundA2aTarget,
+        message_id: str,
+        parts: list[dict[str, Any]],
+        task_id: str | None = None,
+        context_id: str | None = None,
+        agent_name: str | None = None,
+        run_id: str | None = None,
+        effective_scope: dict[str, str] | None = None,
+    ) -> OutboundA2aResult:
+        rpc = {
+            "jsonrpc": "2.0",
+            "id": f"send-{message_id}",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": message_id,
+                    "role": "ROLE_USER",
+                    "parts": parts,
+                    **({"taskId": task_id} if task_id else {}),
+                    **({"contextId": context_id} if context_id else {}),
+                }
+            },
+        }
+        return await self._post(
+            target=target,
+            rpc=rpc,
+            agent_name=agent_name,
+            run_id=run_id,
+            effective_scope=effective_scope,
+        )
+
+    async def send_input(
+        self, *, external_task_id: str, external_context_id: str | None, **kwargs: Any
+    ) -> OutboundA2aResult:
+        """Forward a user answer to the original peer task."""
+        return await self.send_message(
+            task_id=external_task_id, context_id=external_context_id, **kwargs
+        )
+
+    async def get_task(
+        self,
+        *,
+        target: OutboundA2aTarget,
+        external_task_id: str,
+        agent_name: str | None = None,
+        run_id: str | None = None,
+        effective_scope: dict[str, str] | None = None,
+    ) -> OutboundA2aResult:
+        rpc = {
+            "jsonrpc": "2.0",
+            "id": f"get-{external_task_id}",
+            "method": "GetTask",
+            "params": {"id": external_task_id},
+        }
+        return await self._post(
+            target=target,
+            rpc=rpc,
+            agent_name=agent_name,
+            run_id=run_id,
+            effective_scope=effective_scope,
+        )
 
     async def get_extended_agent_card(
         self,
@@ -254,49 +339,8 @@ class HttpA2aTransport(_PeerCardTransport):
         resp.raise_for_status()
         body = resp.json()
         if not isinstance(body, dict):
-            raise OutboundA2aPeerError("A2A peer returned non-object JSON")
+            raise InvalidPeerResponseError("A2A peer returned non-object JSON")
         return body
-
-    async def send_message(
-        self,
-        *,
-        target: OutboundA2aTarget,
-        message_id: str,
-        parts: list[dict[str, Any]],
-        agent_name: str | None = None,
-        run_id: str | None = None,
-        effective_scope: dict[str, str] | None = None,
-    ) -> OutboundA2aResult:
-        rpc = {
-            "jsonrpc": "2.0",
-            "id": f"send-{message_id}",
-            "method": "SendMessage",
-            "params": {
-                "message": {
-                    "messageId": message_id,
-                    "role": "ROLE_USER",
-                    "parts": parts,
-                }
-            },
-        }
-        return await self._post(target, rpc)
-
-    async def get_task(
-        self,
-        *,
-        target: OutboundA2aTarget,
-        external_task_id: str,
-        agent_name: str | None = None,
-        run_id: str | None = None,
-        effective_scope: dict[str, str] | None = None,
-    ) -> OutboundA2aResult:
-        rpc = {
-            "jsonrpc": "2.0",
-            "id": f"get-{external_task_id}",
-            "method": "GetTask",
-            "params": {"id": external_task_id},
-        }
-        return await self._post(target, rpc)
 
 
 class AgentgatewayOutboundA2aTransport(_PeerCardTransport):
@@ -375,61 +419,8 @@ class AgentgatewayOutboundA2aTransport(_PeerCardTransport):
         resp.raise_for_status()
         body = resp.json()
         if not isinstance(body, dict):
-            raise OutboundA2aPeerError("Outbound gateway returned non-object JSON")
+            raise InvalidPeerResponseError("Outbound gateway returned non-object JSON")
         return body
-
-    async def send_message(
-        self,
-        *,
-        target: OutboundA2aTarget,
-        message_id: str,
-        parts: list[dict[str, Any]],
-        agent_name: str | None = None,
-        run_id: str | None = None,
-        effective_scope: dict[str, str] | None = None,
-    ) -> OutboundA2aResult:
-        rpc = {
-            "jsonrpc": "2.0",
-            "id": f"send-{message_id}",
-            "method": "SendMessage",
-            "params": {
-                "message": {
-                    "messageId": message_id,
-                    "role": "ROLE_USER",
-                    "parts": parts,
-                }
-            },
-        }
-        return await self._post(
-            target=target,
-            rpc=rpc,
-            agent_name=agent_name,
-            run_id=run_id,
-            effective_scope=effective_scope,
-        )
-
-    async def get_task(
-        self,
-        *,
-        target: OutboundA2aTarget,
-        external_task_id: str,
-        agent_name: str | None = None,
-        run_id: str | None = None,
-        effective_scope: dict[str, str] | None = None,
-    ) -> OutboundA2aResult:
-        rpc = {
-            "jsonrpc": "2.0",
-            "id": f"get-{external_task_id}",
-            "method": "GetTask",
-            "params": {"id": external_task_id},
-        }
-        return await self._post(
-            target=target,
-            rpc=rpc,
-            agent_name=agent_name,
-            run_id=run_id,
-            effective_scope=effective_scope,
-        )
 
 
 class _A2aPeerSendInput(BaseModel):
@@ -446,6 +437,88 @@ class _A2aPeerSendInput(BaseModel):
     text: str | None = Field(
         default=None,
         description="Convenience text payload wrapped as a single A2A TextPart.",
+    )
+
+
+def new_peer_call(
+    *,
+    thread_id: str,
+    session_id: str,
+    task_id: str,
+    tool_call_id: str,
+    scope: dict[str, str] | None,
+    target: OutboundA2aTarget,
+    parts: list[dict[str, Any]],
+) -> OutboundA2aCallRecord:
+    """Identify a logical effect across attempts without persisting the request body."""
+    scope_key = effective_scope_key(scope)
+    operation_id = canonical_json_digest([scope_key, session_id, thread_id, task_id, tool_call_id])
+    now = now_utc_iso()
+    return OutboundA2aCallRecord(
+        thread_id=thread_id,
+        session_id=session_id,
+        task_id=task_id,
+        scope_key=scope_key,
+        operation_id=operation_id,
+        tool_call_id=tool_call_id,
+        target_digest=canonical_json_digest([target.url, target.did]),
+        request_digest=canonical_json_digest(parts),
+        message_id=str(uuid.uuid5(_OUTBOUND_A2A_NS, operation_id)),
+        created_at=now,
+        updated_at=now,
+        status="delivery_uncertain",
+    )
+
+
+def _peer_outcome(
+    call: OutboundA2aCallRecord, response: OutboundA2aResult
+) -> OutboundA2aCallRecord:
+    """Validate identity before accepting a transition or exposing a result."""
+    if call.external_task_id and response.task_id != call.external_task_id:
+        raise InvalidPeerResponseError("Peer changed task identity")
+    result = response.result
+    task = result.get("task", {}) if isinstance(result, dict) else {}
+    if not isinstance(task, dict):
+        raise InvalidPeerResponseError("Invalid task result")
+    context_id = task.get("contextId")
+    if context_id is not None and (
+        not isinstance(context_id, str) or not 0 < len(context_id) <= 200
+    ):
+        raise InvalidPeerResponseError("Invalid peer context identity")
+    if response.task_id is not None and not 0 < len(response.task_id) <= 200:
+        raise InvalidPeerResponseError("Invalid peer task identity")
+    if context_id and call.external_context_id and context_id != call.external_context_id:
+        raise InvalidPeerResponseError("Peer changed context identity")
+    state = response.state
+    if state in {"completed", "failed"}:
+        if task:
+            # Omit peer history and task-level metadata from the replay cache.
+            result = {
+                "kind": "task",
+                "task": {
+                    k: task[k] for k in ("id", "contextId", "status", "artifacts") if k in task
+                },
+            }
+        saved = {"status": state, "result": result}
+    elif state in {"auth_required", "input_required", "working"} and response.task_id:
+        saved = {}
+        if state == "input_required":
+            status = task.get("status", {})
+            message = status.get("message", {}) if isinstance(status, dict) else {}
+            parts = message.get("parts", []) if isinstance(message, dict) else []
+            if not isinstance(parts, list):
+                raise InvalidPeerResponseError("Invalid peer input request")
+            saved["question"] = " ".join(
+                p["text"] for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)
+            )[:1024]
+    else:
+        raise InvalidPeerResponseError("Invalid peer task state or identity")
+    return replace(
+        call,
+        status=state,
+        result_json=saved,
+        external_task_id=response.task_id,
+        external_context_id=context_id or call.external_context_id,
     )
 
 
@@ -499,181 +572,146 @@ def create_a2a_peer_send_tool(
         else:
             raise ValueError("a2a_peer_send requires parts, data, or text")
 
-        message_id = str(uuid.uuid5(_OUTBOUND_A2A_NS, f"{thread_id}:{tool_call_id}"))
-        record, claimed = await store.claim_outbound_a2a_call(thread_id, tool_call_id, message_id)
-
-        # 1. Short-circuit replay if this tool call already completed or terminally failed.
-        if record.status in {"completed", "failed"} and record.result_json is not None:
+        task_id = getattr(ctx, "task_id", None)
+        session_id = getattr(ctx, "session_id", None)
+        if not task_id or not session_id:
+            raise ValueError("A bound task and session are required for outbound A2A")
+        call = new_peer_call(
+            thread_id=thread_id,
+            session_id=session_id,
+            task_id=task_id,
+            tool_call_id=tool_call_id,
+            scope=effective_scope,
+            target=target,
+            parts=resolved_parts,
+        )
+        record, claimed = await store.claim_outbound_a2a_call(call)
+        if record.status in {"completed", "failed"}:
             return dict(record.result_json)
+        options: dict[str, Any] = {
+            "target": target,
+            "agent_name": agent_name,
+            "run_id": run_id,
+            "effective_scope": effective_scope,
+        }
 
-        async def _poll_until_settled(external_task_id: str) -> OutboundA2aResult:
-            latest = OutboundA2aResult(state="working", task_id=external_task_id)
+        send_input = getattr(transport, "send_input", None)
+
+        async def exchange(
+            action: Literal["send", "input", "poll"], *, answer: str | None = None
+        ) -> None:
+            nonlocal record
+            try:
+                if action == "send":
+                    reply = await transport.send_message(
+                        **options,
+                        message_id=record.message_id,
+                        parts=resolved_parts,
+                    )
+                elif action == "input":
+                    if not callable(send_input) or not answer:
+                        raise RuntimeError("Peer input unavailable")
+                    reply = await send_input(
+                        **options,
+                        external_task_id=record.external_task_id,
+                        external_context_id=record.external_context_id,
+                        message_id=str(
+                            uuid.uuid5(
+                                _OUTBOUND_A2A_NS, f"{record.operation_id}:{record.resume_count}"
+                            )
+                        ),
+                        parts=[{"text": answer}],
+                    )
+                else:
+                    reply = await transport.get_task(
+                        **options,
+                        external_task_id=record.external_task_id,
+                    )
+                next_record = _peer_outcome(record, reply)
+                if next_record.status == "input_required" and not callable(send_input):
+                    next_record = replace(
+                        next_record,
+                        status="failed",
+                        result_json={
+                            "status": "failed",
+                            "error": "Peer input unsupported by transport",
+                        },
+                    )
+            except (httpx.HTTPError, TimeoutError, InvalidPeerResponseError, json.JSONDecodeError):
+                # A failed read is safe to repeat. A failed write may have taken effect.
+                next_record = replace(
+                    record,
+                    status="waiting" if action == "poll" else "delivery_uncertain",
+                    result_json=None,
+                )
+            except OutboundA2aPeerError:
+                next_record = replace(
+                    record,
+                    status="failed",
+                    result_json={
+                        "status": "failed",
+                        "error": "Peer rejected the request",
+                    },
+                )
+            record = await store.update_outbound_a2a_call(next_record)
+
+        # The claim records uncertainty before dispatch. Only its winner can
+        # send. A replay never overwrites a worker still awaiting the response.
+        if claimed:
+            await exchange("send")
+
+        # LangGraph replays interrupt answers by position when it restarts a tool.
+        # Consume answers already applied before asking for a new one.
+        consumed = 0
+        while record.status not in {"completed", "failed"}:
             for _ in range(max_working_polls):
-                latest = await transport.get_task(
-                    target=target,
-                    external_task_id=external_task_id,
-                    agent_name=agent_name,
-                    run_id=run_id,
-                    effective_scope=effective_scope,
-                )
-                if latest.state != "working":
-                    return latest
+                if record.status != "working":
+                    break
                 await asyncio.sleep(poll_interval_seconds)
-            return latest
-
-        # 2. First dispatch (or safe idempotent retry after crash before response was saved).
-        if record.status == "pending_send":
-            if not claimed and not target.idempotent_message_id:
-                return {
-                    "status": "delivery_uncertain",
-                    "message_id": record.message_id,
-                }
-            try:
-                resp = await transport.send_message(
-                    target=target,
-                    message_id=record.message_id,
-                    parts=resolved_parts,
-                    agent_name=agent_name,
-                    run_id=run_id,
-                    effective_scope=effective_scope,
-                )
-            except OutboundA2aPeerError as exc:
-                failure = {"status": "failed", "error": str(exc)}
-                await store.update_outbound_a2a_call(
-                    thread_id,
-                    tool_call_id,
-                    status="failed",
-                    result_json=failure,
-                )
-                return failure
-
-            if resp.state == "completed":
-                out = {"status": "completed", "result": resp.result}
-                await store.update_outbound_a2a_call(
-                    thread_id,
-                    tool_call_id,
-                    status="completed",
-                    external_task_id=resp.task_id,
-                    result_json=out,
-                )
-                return out
-            if resp.state == "failed":
-                out = {"status": "failed", "result": resp.result}
-                await store.update_outbound_a2a_call(
-                    thread_id,
-                    tool_call_id,
-                    status="failed",
-                    external_task_id=resp.task_id,
-                    result_json=out,
-                )
-                return out
-            if resp.state == "working":
-                if not resp.task_id:
-                    raise RuntimeError("Remote A2A peer returned working without task.id")
+                await exchange("poll")
+            if record.status in {"completed", "failed"}:
+                break
+            if record.status == "working":
+                record = await store.update_outbound_a2a_call(replace(record, status="waiting"))
+            kind = {
+                "waiting": "peer_working",
+                "auth_required": "auth_required",
+                "input_required": "peer_input_required",
+                "delivery_uncertain": "delivery_uncertain",
+            }[record.status]
+            pause = {
+                "kind": kind,
+                "task_id": task_id,
+                "external_task_id": record.external_task_id,
+                "message_id": record.message_id,
+                "question": (record.result_json or {}).get("question"),
+                "retry_allowed": target.idempotent_message_id and not record.external_task_id,
+            }
+            while consumed < record.resume_count:
+                interrupt(pause)
+                consumed += 1
+            resumed = interrupt(pause)
+            consumed += 1
+            answer = resumed.get("input") if isinstance(resumed, dict) else resumed
+            record = replace(record, resume_count=consumed)
+            if kind == "peer_input_required":
+                if isinstance(answer, str) and answer.strip():
+                    record = await store.update_outbound_a2a_call(
+                        replace(record, status="delivery_uncertain", result_json=None)
+                    )
+                    await exchange("input", answer=answer)
+                else:
+                    record = await store.update_outbound_a2a_call(record)
+            elif record.external_task_id:
+                await exchange("poll")
+            elif pause["retry_allowed"] and answer == "retry":
                 record = await store.update_outbound_a2a_call(
-                    thread_id,
-                    tool_call_id,
-                    status="in_progress",
-                    external_task_id=resp.task_id,
+                    replace(record, status="delivery_uncertain")
                 )
-            elif resp.state in {"auth_required", "input_required"}:
-                if not resp.task_id:
-                    raise RuntimeError("Remote A2A peer returned auth_required without task.id")
-                record = await store.update_outbound_a2a_call(
-                    thread_id,
-                    tool_call_id,
-                    status="auth_required",
-                    external_task_id=resp.task_id,
-                )
-
-        # 3. Poll if remote task was left in_progress.
-        if record.status == "in_progress":
-            if not record.external_task_id:
-                raise RuntimeError("in_progress outbound A2A call missing external_task_id")
-            settled = await _poll_until_settled(record.external_task_id)
-            if settled.state == "completed":
-                out = {"status": "completed", "result": settled.result}
-                await store.update_outbound_a2a_call(
-                    thread_id,
-                    tool_call_id,
-                    status="completed",
-                    result_json=out,
-                )
-                return out
-            if settled.state == "failed":
-                out = {"status": "failed", "result": settled.result}
-                await store.update_outbound_a2a_call(
-                    thread_id,
-                    tool_call_id,
-                    status="failed",
-                    result_json=out,
-                )
-                return out
-            if settled.state in {"auth_required", "input_required"}:
-                record = await store.update_outbound_a2a_call(
-                    thread_id,
-                    tool_call_id,
-                    status="auth_required",
-                )
+                await exchange("send")
             else:
-                return {"status": "in_progress", "external_task_id": record.external_task_id}
-
-        # 4. Pause on auth_required and recover remote task on resume.
-        while record.status == "auth_required":
-            if not record.external_task_id:
-                raise RuntimeError("auth_required outbound A2A call missing external_task_id")
-            interrupt(
-                {
-                    "kind": "auth_required",
-                    "external_task_id": record.external_task_id,
-                    "message_id": record.message_id,
-                }
-            )
-            try:
-                resumed = await transport.get_task(
-                    target=target,
-                    external_task_id=record.external_task_id,
-                    agent_name=agent_name,
-                    run_id=run_id,
-                    effective_scope=effective_scope,
-                )
-            except OutboundA2aPeerError as exc:
-                failure = {"status": "failed", "error": str(exc)}
-                await store.update_outbound_a2a_call(
-                    thread_id,
-                    tool_call_id,
-                    status="failed",
-                    result_json=failure,
-                )
-                return failure
-
-            if resumed.state == "working":
-                resumed = await _poll_until_settled(record.external_task_id)
-
-            if resumed.state == "completed":
-                out = {"status": "completed", "result": resumed.result}
-                await store.update_outbound_a2a_call(
-                    thread_id,
-                    tool_call_id,
-                    status="completed",
-                    result_json=out,
-                )
-                return out
-            if resumed.state == "failed":
-                out = {"status": "failed", "result": resumed.result}
-                await store.update_outbound_a2a_call(
-                    thread_id,
-                    tool_call_id,
-                    status="failed",
-                    result_json=out,
-                )
-                return out
-            if resumed.state in {"auth_required", "input_required"}:
-                # Early wake-up before remote peer finished approval: stay in auth_required.
-                continue
-            return {"status": "in_progress", "external_task_id": record.external_task_id}
-
-        return {"status": record.status, "external_task_id": record.external_task_id}
+                record = await store.update_outbound_a2a_call(record)
+        return dict(record.result_json)
 
     return StructuredTool.from_function(
         coroutine=a2a_peer_send,

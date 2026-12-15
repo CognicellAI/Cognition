@@ -1,5 +1,16 @@
 # Cognition Roadmap
 
+## Outbound A2A task lifecycle
+
+Layers 2, 4 and 6, large effort. The 0.18 candidate uses the existing task,
+checkpoint and peer contracts to enforce deployment, Agent and caller policy
+together. Replay belongs to one scoped task and request. The runtime separates
+authorization, input, waiting and uncertain delivery. Migration 013 preserves
+unbound 012 records without adopting them into new tasks. Standalone tests
+cover denial without network calls, restart and multi-turn recovery. Memory,
+SQLite and PostgreSQL tests cover sibling-safe task deletion and retention.
+See the [builder walkthrough](docs/guides/a2a.md#delegate-a-task-to-a-peer).
+
 ## MicroVM sandbox as tool
 
 Layer 3 execution and Layer 4 graph construction, medium effort. Reuse pinned
@@ -46,7 +57,15 @@ The runtime hardening implementation was merged in [PR 235](https://github.com/C
 
 The branch adds scoped relational transactions, uniqueness preflight, request recovery, bounded budgets, durable OAuth handoffs, graph state views and a read-only event tail. See the [operator cutover](docs/guides/deployment.md#runtime-hardening-branch-cutover). SQLite and PostgreSQL passed upgrade, downgrade and re-upgrade from schema 007. Two independent workers passed the PostgreSQL coordination checks. Real Docker and Kubernetes sandboxes passed file transfer, deadline and release checks. The installed wheel passed SQLite readiness and configuration preflight without PostgreSQL drivers. The default MicroVM command server and SDK were tested locally. Live AWS allocation and warm resume remain unverified on this revision.
 
-The official full A2A 1.0 TCK at `5996b79` reported 91 passed, one failed and 173 skipped. Cognition returned the required unsupported-media code for CORE-SEND-003. The pinned validator expects a successful operation. Release review must retain this disposition. [A2A TCK issue 202](https://github.com/a2aproject/a2a-tck/issues/202) · [Runtime admission decision](docs/architecture/decisions/0006-runtime-admission-and-execution-ownership.md)
+### A2A 1.0 release evidence
+
+Layers 6–7, small effort. Update the official TCK from `5996b79` to
+`5e6f37c` for [the corrected unsupported-media check](https://github.com/a2aproject/a2a-tck/pull/276).
+Use an isolated Python 3.15 environment with the upstream lockfile. Verify
+`CORE-SEND-003` passes on the existing JSON-RPC fixture in both suites.
+Show manual and untested requirements separately in the evidence archive.
+See the [release checklist](docs/guides/release-checklist.md#a2a-v1-conformance)
+and [runtime admission decision](docs/architecture/decisions/0006-runtime-admission-and-execution-ownership.md).
 
 ## MCP transport resilience
 
@@ -232,6 +251,7 @@ See AGENTS.md for category definitions, DoD requirements, and precedence rules.
 
 | Date | Description | Issue | Layer | Status |
 |------|-------------|-------|-------|--------|
+| 2026-12-11 | Confirm teardown when AWS reports that the exact tracked MicroVM is missing during termination or its confirmation poll. | [Provider response regression](tests/unit/test_aws_lambda_microvm_sandbox.py) | 3 | In review |
 | 2026-11-24 | Forward the trusted invocation run ID in managed MCP context so separate runs in one thread have distinct IDs. Preserve the configured fallback and omit the header when only a thread ID is available. | [Shared-thread regression](tests/unit/test_mcp_auth.py), [PR #232](https://github.com/CognicellAI/Cognition/pull/232) | 4 | In review |
 | 2026-09-13 | Correct optional OpenTelemetry fallback typing so strict mypy remains valid with both minimal and full dependency sets. | v0.16.0 release validation | 1/7 | Implemented on `codex/release-mypy-cleanup`; validation pending |
 | 2026-09-02 | Normalize persisted pre-v0.14 Agent definitions by removing retired inline capability fields, updating revision identity, and preserving exact-scope and historical run boundaries. | [#209](https://github.com/CognicellAI/Cognition/issues/209), [Kennel #63](https://github.com/CognicellAI/Kennel/issues/63#issuecomment-5515261183) | 2/4 | Implemented on `main`; v0.14.1 release validation pending |
@@ -242,7 +262,7 @@ See AGENTS.md for category definitions, DoD requirements, and precedence rules.
 | 2026-08-04 | Align the Agent-owned Skills backend with the installed Deep Agents `BackendProtocol` (`ls`/`als` and raw read content), and add a two-server workload-token-exchange regression proving exact-audience token isolation under concurrent use. | KennelAMS RC2 local integration evaluation | 4 | Implemented on `release/v0.14.0`; release validation pending |
 | 2026-08-03 | Keep generated A2A release evidence release-independent and exclude external consumer names from public release artifacts. | v0.14.0-rc.1 evidence review | 7 | In Review |
 | 2026-07-29 | Avoid duplicate CI runs for release branches by using pull-request validation for `release/**` and reserving push validation for long-lived branches. | PR #166 ran identical push and pull-request jobs | 7 | Implemented |
-| 2026-07-29 | Reject inbound A2A Parts whose declared `mediaType` is not advertised by the selected Agent Card, returning `ContentTypeNotSupportedError` before durable task creation or model execution for unary and streaming sends. | Official A2A v1 TCK `CORE-SEND-003` | 6 | Implemented; upstream TCK requirement metadata incorrectly treats the required error as an operation failure |
+| 2026-07-29 | Reject inbound A2A Parts whose declared `mediaType` is not advertised by the selected Agent Card, returning `ContentTypeNotSupportedError` before durable task creation or model execution for unary and streaming sends. | Official A2A v1 TCK `CORE-SEND-003` | 6 | Implemented. Upstream corrected the expected error in TCK revision `5e6f37c` |
 | 2026-07-27 | Ensure release images install Cognition's project console scripts and migration assets so documented `cognition db upgrade/current/history` commands are available inside the container with required Alembic/PostgreSQL packages; fix async SQLite migration URLs for disposable migration smoke tests. | Kennel rc1 staging upgrade blocker: image lacks documented migration executable/package path | 1/2 | Implemented on `release/v0.13.0`; release validation pending |
 | 2026-07-26 | Replace text-derived token estimates with one terminal, provider-authoritative Usage Event per durable run; aggregate normalized LangChain `AIMessage.usage_metadata`, enable provider streaming-usage metadata where safely supported, report complete/partial/unavailable coverage, preserve nullable compatibility fields, and remove Cognition pricing estimates. | Cognition usage totals can disagree materially with provider-reported model-span usage and currently present estimates as authoritative values. | 2/4/6 | In Progress |
 | 2026-07-23 | Bound encoded OTLP trace-export requests below an operator-configured byte ceiling, split batches before export, and measure spans that cannot fit individually. | Long agent runs can exceed common OTLP/gRPC Collector receive limits and lose telemetry | 7 | Implemented on `release/v0.13.0`; release validation pending |
