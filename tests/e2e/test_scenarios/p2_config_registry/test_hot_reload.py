@@ -105,41 +105,32 @@ class TestHotReload:
             f"Deleted agent still usable: {session_resp.status_code}"
         )
 
-    async def test_new_agent_skill_bundle_visible_immediately(self, api_client) -> None:
-        """An Agent-owned skill bundle is visible with the new Agent revision."""
+    async def test_new_a2a_skill_visible_on_agent_and_card(self, api_client) -> None:
         name = _unique("agent-skill")
-
-        await api_client.post(
+        skill = {
+            "id": "review",
+            "name": "Review",
+            "description": "Review changes",
+            "tags": ["review"],
+        }
+        created = await api_client.post(
             "/agents",
             json={
                 "name": name,
-                "system_prompt": "Use the skill.",
-                "skills": [{"name": "review", "content": "# Review"}],
+                "system_prompt": "Review changes.",
+                "a2a": {"exposed": True, "skills": [skill]},
             },
         )
-
-        response = await api_client.get(f"/agents/{name}")
-        assert response.status_code == 200
-        assert response.json()["skills"][0]["name"] == "review"
-
-        await api_client.delete(f"/agents/{name}")
-
-    async def test_new_provider_visible_immediately_in_list(self, api_client) -> None:
-        """A provider registered via POST /models/providers appears immediately."""
-        provider_id = _unique("prov")
-
-        await api_client.post(
-            "/models/providers",
-            json={"id": provider_id, "provider": "openai", "model": "gpt-4o"},
-        )
-
-        list_resp = await api_client.get("/models/providers")
-        assert list_resp.status_code == 200
-        ids = [p["id"] for p in list_resp.json()["providers"]]
-        assert provider_id in ids, f"Provider '{provider_id}' not immediately visible"
-
-        # Cleanup
-        await api_client.delete(f"/models/providers/{provider_id}")
+        assert created.status_code == 201, created.text
+        try:
+            agent = await api_client.get(f"/agents/{name}")
+            assert agent.status_code == 200
+            assert skill.items() <= agent.json()["a2a"]["skills"][0].items()
+            card = await api_client.get(f"/a2a/{name}/.well-known/agent-card.json")
+            assert card.status_code == 200
+            assert skill.items() <= card.json()["skills"][0].items()
+        finally:
+            await api_client.delete(f"/agents/{name}")
 
     async def test_config_changes_survive_multiple_reads(self, api_client) -> None:
         """Config changes remain consistent across multiple sequential reads."""

@@ -1,1 +1,1 @@
-"""P2 GUI scenarios - Extensibility tests."""
+"""Client discovery and session management scenarios."""

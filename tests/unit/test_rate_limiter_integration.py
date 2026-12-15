@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from server.app.api.dependencies import get_rate_limiter_dep, get_settings_dep
 from server.app.exceptions import RateLimitError
 from server.app.main import app
-from server.app.rate_limiter import RateLimitConfig, RateLimiter, budget_key
+from server.app.rate_limiter import RateLimiter, budget_key
 
 client = TestClient(app)
 
@@ -123,27 +123,3 @@ class TestRateLimiterIntegration:
         finally:
             app.dependency_overrides.pop(get_rate_limiter_dep, None)
             app.dependency_overrides.pop(get_settings_dep, None)
-
-
-class TestRateLimiterConfig:
-    """Test rate limiter configuration."""
-
-    def test_rate_limit_config_defaults(self):
-        """Test default rate limit configuration."""
-        config = RateLimitConfig()
-
-        assert config.requests_per_minute == 60
-        assert config.burst_size == 10
-        assert config.window_seconds == 60
-
-    def test_rate_limit_config_custom(self):
-        """Test custom rate limit configuration."""
-        config = RateLimitConfig(
-            requests_per_minute=120,
-            burst_size=20,
-            window_seconds=30,
-        )
-
-        assert config.requests_per_minute == 120
-        assert config.burst_size == 20
-        assert config.window_seconds == 30

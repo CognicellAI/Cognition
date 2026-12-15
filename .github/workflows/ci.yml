@@ -48,6 +48,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --all-extras --dev
 
+      - name: Check collection across all test suites
+        run: uv run pytest --collect-only -q
+
       - name: Run unit tests
         run: |
           uv run pytest tests/unit -v

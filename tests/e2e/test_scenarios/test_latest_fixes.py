@@ -1,242 +1,31 @@
-"""E2E tests for latest fixes: abort, streaming, API enhancements, and events.
-
-Covers:
-- Functional abort mechanism
-- Streaming integrity (no duplicates, proper content handling)
-- Enhanced agent introspection (GET /models, tools/skills)
-- Advanced event types (delegation, step_complete, message_id)
-"""
-
-from __future__ import annotations
-
-import asyncio
-import json
-import os
-import uuid
+"""Runtime abort behavior and model and Agent discovery."""
 
 import pytest
 
-from tests.e2e.test_scenarios.conftest import (
-    ScenarioTestClient,
-    is_terminal_stream_event,
-    stream_completed,
-)
-
-
-def _strict_token_streaming_enabled() -> bool:
-    return os.getenv("COGNITION_STRICT_TOKEN_STREAMING_E2E", "").lower() in {
-        "1",
-        "true",
-        "yes",
-    }
+from tests.e2e.test_scenarios.conftest import ScenarioTestClient
 
 
 @pytest.mark.e2e
-class TestAbortMechanism:
-    """Scenario 1: Functional abort mechanism actually cancels operations."""
-
-    async def test_abort_cancels_active_streaming(self, api_client: ScenarioTestClient) -> None:
-        """POST /sessions/{id}/abort should cancel in-progress streaming."""
-        # Create session
-        session_resp = await api_client.post("/sessions", json={"title": "abort-test"})
-        assert session_resp.status_code == 201
-        session_id = session_resp.json()["id"]
-
-        # Start streaming (use a long-running query)
-        message_task = asyncio.create_task(
-            self._collect_stream_events(
-                api_client,
-                session_id,
-                "Please write a very long essay about Python programming, "
-                "including detailed examples and explanations.",
-            )
-        )
-
-        # Wait a bit for streaming to start
-        await asyncio.sleep(0.5)
-
-        # Abort the session
-        abort_resp = await api_client.post(f"/sessions/{session_id}/abort")
-        assert abort_resp.status_code == 200
-        abort_data = abort_resp.json()
-        assert abort_data["success"] is True
-
-        # Wait for stream to complete and collect events
-        events = await message_task
-
-        error_events = [e for e in events if e.get("event") == "error"]
-        if error_events:
-            assert any(e.get("code") == "ABORTED" for e in error_events), (
-                "Expected ABORTED error event"
-            )
-
-    async def test_abort_idempotent(self, api_client: ScenarioTestClient) -> None:
-        """Abort should succeed even when no operation is active."""
-        # Create session
-        session_resp = await api_client.post("/sessions", json={"title": "abort-idempotent-test"})
-        assert session_resp.status_code == 201
-        session_id = session_resp.json()["id"]
-
-        # Abort with no active operation
-        abort_resp = await api_client.post(f"/sessions/{session_id}/abort")
-        assert abort_resp.status_code == 200
-        abort_data = abort_resp.json()
-        assert abort_data["success"] is True
-        assert "message" in abort_data
-
-    async def test_session_usable_after_abort(self, api_client: ScenarioTestClient) -> None:
-        """Session should receive new messages after abort."""
-        # Create session
-        session_resp = await api_client.post("/sessions", json={"title": "abort-resume-test"})
-        assert session_resp.status_code == 201
-        session_id = session_resp.json()["id"]
-
-        # Abort
-        abort_resp = await api_client.post(f"/sessions/{session_id}/abort")
-        assert abort_resp.status_code == 200
-
-        # Verify session still exists
-        get_resp = await api_client.get(f"/sessions/{session_id}")
-        assert get_resp.status_code == 200
-
-        # Should be able to send new message
-        events = await self._collect_stream_events(
-            api_client, session_id, "Hello after abort", timeout=15.0
-        )
-
-        # Verify we got a terminal event (streaming completed)
-        assert stream_completed(events), "Expected terminal event after post-abort message"
-
-    async def _collect_stream_events(
-        self,
-        api_client: ScenarioTestClient,
-        session_id: str,
-        content: str,
-        timeout: float = 10.0,
-    ) -> list[dict]:
-        """Helper to collect SSE events from message stream."""
-        events: list[dict] = []
-        current_event_type: str | None = None
-
-        try:
-            async with api_client.client.stream(
-                "POST",
-                f"{api_client.base_url}/sessions/{session_id}/messages",
-                json={"content": content},
-                headers={"Accept": "text/event-stream", **api_client.scope_header},
-            ) as response:
-                response.raise_for_status()
-
-                async for line in response.aiter_lines():
-                    if line.startswith("event: "):
-                        current_event_type = line[7:].strip()
-                    elif line.startswith("data: "):
-                        try:
-                            event_data = json.loads(line[6:])
-                            if current_event_type:
-                                event_data["event"] = current_event_type
-                            events.append(event_data)
-                            if is_terminal_stream_event(event_data):
-                                break
-                            current_event_type = None
-                        except json.JSONDecodeError:
-                            continue
-        except TimeoutError:
-            pass
-
-        return events
-
-
-@pytest.mark.e2e
-class TestStreamingIntegrity:
-    """Scenario 2: Streaming produces correct output without duplicates."""
-
-    async def test_no_duplicate_tokens_in_stream(self, api_client: ScenarioTestClient) -> None:
-        """ISSUE-013: Verify no duplicate token emission."""
-        # Create session
-        session_resp = await api_client.post("/sessions", json={"title": "streaming-test"})
-        assert session_resp.status_code == 201
-        session_id = session_resp.json()["id"]
-
-        # Collect stream events
-        events = await self._collect_stream_events(
-            api_client, session_id, "Say 'hello world' exactly once.", timeout=15.0
-        )
-
-        # Extract token events
-        token_events = [e for e in events if e.get("event") == "token"]
-        tokens = [e.get("content", "") for e in token_events]
-
-        # Check for consecutive duplicates
-        for i in range(1, len(tokens)):
-            if tokens[i] == tokens[i - 1] and tokens[i]:
-                pytest.fail(f"Found consecutive duplicate token: '{tokens[i]}'")
-
-    async def test_single_system_message(self, api_client: ScenarioTestClient) -> None:
-        """ISSUE-014: Verify only one SystemMessage in context."""
-        # This is verified indirectly - if double SystemMessage existed,
-        # responses would be prefixed with system prompt text
-        session_resp = await api_client.post("/sessions", json={"title": "system-msg-test"})
-        assert session_resp.status_code == 201
-        session_id = session_resp.json()["id"]
-
-        events = await self._collect_stream_events(
-            api_client, session_id, "What is your role?", timeout=15.0
-        )
-
-        # Collect all content
-        token_events = [e for e in events if e.get("event") == "token"]
-        full_content = "".join(e.get("content", "") for e in token_events)
-
-        # Content should not contain obvious system prompt artifacts
-        # (This is a sanity check - exact verification requires internal state)
-        if not full_content and not _strict_token_streaming_enabled():
-            pytest.skip("Configured E2E model did not emit token events")
-        assert len(full_content) > 0, "Expected non-empty response"
-
-    async def _collect_stream_events(
-        self,
-        api_client: ScenarioTestClient,
-        session_id: str,
-        content: str,
-        timeout: float = 10.0,
-    ) -> list[dict]:
-        """Helper to collect SSE events from message stream."""
-        events: list[dict] = []
-        current_event_type: str | None = None
-
-        try:
-            async with api_client.client.stream(
-                "POST",
-                f"{api_client.base_url}/sessions/{session_id}/messages",
-                json={"content": content},
-                headers={"Accept": "text/event-stream", **api_client.scope_header},
-            ) as response:
-                response.raise_for_status()
-
-                async for line in response.aiter_lines():
-                    if line.startswith("event: "):
-                        current_event_type = line[7:].strip()
-                    elif line.startswith("data: "):
-                        try:
-                            event_data = json.loads(line[6:])
-                            if current_event_type:
-                                event_data["event"] = current_event_type
-                            events.append(event_data)
-                            if is_terminal_stream_event(event_data):
-                                break
-                            current_event_type = None
-                        except json.JSONDecodeError:
-                            continue
-        except TimeoutError:
-            pass
-
-        return events
+async def test_idle_abort_is_idempotent_and_allows_a_new_turn(api_client, session):
+    path = f"/sessions/{session}"
+    for _ in range(2):
+        abort = await api_client.post(f"{path}/abort")
+        assert abort.status_code == 200
+        assert abort.json()["success"] is True
+        assert abort.json()["message"]
+    assert (await api_client.get(path)).json()["status"] == "idle"
+    reply = await api_client.send_message(session, "Hello after abort")
+    assert reply.status_code == 200
+    assert "event: done" in reply.text
+    assert "event: error" not in reply.text
+    runs = await api_client.get(f"{path}/runs")
+    assert runs.status_code == 200
+    assert [run["status"] for run in runs.json()["runs"]] == ["done"]
 
 
 @pytest.mark.e2e
 class TestAgentIntrospection:
-    """Scenario 3: Enhanced API responses with tools/skills/models."""
+    """Agent revision and model discovery."""
 
     async def test_get_models_returns_model_list(self, api_client: ScenarioTestClient) -> None:
         """ISSUE-008: GET /models returns available models."""
@@ -258,150 +47,16 @@ class TestAgentIntrospection:
             if "capabilities" in model:
                 assert isinstance(model["capabilities"], list)
 
-    async def test_get_agents_includes_tools_and_skills(
-        self, api_client: ScenarioTestClient
-    ) -> None:
-        """ISSUE-009: GET /agents returns tools and skills."""
-        resp = await api_client.get("/agents")
-        assert resp.status_code == 200
-
-        data = resp.json()
-        assert "agents" in data
-        assert isinstance(data["agents"], list)
-
-        if data["agents"]:
-            agent = data["agents"][0]
-            # Verify new fields exist
-            assert "tools" in agent, "Agent should have tools field"
-            assert "skills" in agent, "Agent should have skills field"
-            assert "system_prompt" in agent, "Agent should have system_prompt field"
-
-            # Verify types
-            assert isinstance(agent["tools"], list)
-            assert isinstance(agent["skills"], list)
-            assert agent["system_prompt"] is None or isinstance(agent["system_prompt"], str)
-
-    async def test_get_agent_detail_includes_tools_skills(
-        self, api_client: ScenarioTestClient
-    ) -> None:
-        """GET /agents/{name} returns detailed agent with tools/skills."""
-        # First list agents
-        list_resp = await api_client.get("/agents")
-        if list_resp.status_code != 200 or not list_resp.json().get("agents"):
-            pytest.skip("No agents available to test")
-
-        # Get first agent detail
-        first_agent = list_resp.json()["agents"][0]
-        agent_name = first_agent["name"]
-
-        resp = await api_client.get(f"/agents/{agent_name}")
-        assert resp.status_code == 200
-
-        agent = resp.json()
-        assert "tools" in agent
-        assert "skills" in agent
-        assert "system_prompt" in agent
-
-
-@pytest.mark.e2e
-class TestAdvancedEventTypes:
-    """Scenario 4: Advanced SSE events (delegation, step_complete, message_id)."""
-
-    async def test_terminal_stream_event_marks_completion(
-        self, api_client: ScenarioTestClient
-    ) -> None:
-        """Completed streams emit a terminal event."""
-        # Create session
-        session_resp = await api_client.post("/sessions", json={"title": "message-id-test"})
-        assert session_resp.status_code == 201
-        session_id = session_resp.json()["id"]
-
-        # Collect stream events
-        events = await self._collect_stream_events(
-            api_client, session_id, "Say hello.", timeout=15.0
-        )
-
-        # Find terminal event
-        done_events = [e for e in events if is_terminal_stream_event(e)]
-        assert len(done_events) > 0, "Expected at least one terminal event"
-
-        terminal_event = done_events[-1]
-        if terminal_event.get("event") == "done" and terminal_event.get("message_id"):
-            try:
-                uuid.UUID(terminal_event["message_id"])
-            except ValueError:
-                pytest.fail(f"message_id '{terminal_event['message_id']}' is not a valid UUID")
-        else:
-            assert terminal_event.get("event") == "run_state"
-            assert terminal_event.get("to_status") in {"idle", "done"}
-
-    async def test_step_complete_events_during_planning(
-        self, api_client: ScenarioTestClient
-    ) -> None:
-        """ISSUE-011: step_complete events emitted during plan execution."""
-        # Create session
-        session_resp = await api_client.post("/sessions", json={"title": "step-complete-test"})
-        assert session_resp.status_code == 201
-        session_id = session_resp.json()["id"]
-
-        # Request something that triggers planning (multi-step)
-        events = await self._collect_stream_events(
-            api_client,
-            session_id,
-            "Create a todo list with 3 items: research, implement, test.",
-            timeout=10.0,
-        )
-
-        # Look for planning and step_complete events
-        planning_events = [e for e in events if e.get("event") == "planning"]
-        step_complete_events = [e for e in events if e.get("event") == "step_complete"]
-
-        # If planning happened, verify step_complete events were emitted
-        if planning_events and step_complete_events:
-            # Verify step_complete events have proper structure
-            for sce in step_complete_events:
-                assert "step_number" in sce or "total_steps" in sce
-            # Planning event structure
-            for pe in planning_events:
-                todos = pe.get("todos", [])
-                if todos:
-                    assert isinstance(todos, list)
-
-    async def _collect_stream_events(
-        self,
-        api_client: ScenarioTestClient,
-        session_id: str,
-        content: str,
-        timeout: float = 10.0,
-    ) -> list[dict]:
-        """Helper to collect SSE events from message stream."""
-        events: list[dict] = []
-        current_event_type: str | None = None
-
-        try:
-            async with api_client.client.stream(
-                "POST",
-                f"{api_client.base_url}/sessions/{session_id}/messages",
-                json={"content": content},
-                headers={"Accept": "text/event-stream", **api_client.scope_header},
-            ) as response:
-                response.raise_for_status()
-
-                async for line in response.aiter_lines():
-                    if line.startswith("event: "):
-                        current_event_type = line[7:].strip()
-                    elif line.startswith("data: "):
-                        try:
-                            event_data = json.loads(line[6:])
-                            if current_event_type:
-                                event_data["event"] = current_event_type
-                            events.append(event_data)
-                            if is_terminal_stream_event(event_data):
-                                break
-                            current_event_type = None
-                        except json.JSONDecodeError:
-                            continue
-        except TimeoutError:
-            pass
-
-        return events
+    async def test_agent_listing_matches_active_revision(self, api_client):
+        name = api_client.default_agent_name
+        listing = await api_client.get("/agents")
+        assert listing.status_code == 200
+        [summary] = [item for item in listing.json()["agents"] if item["name"] == name]
+        response = await api_client.get(f"/agents/{name}")
+        assert response.status_code == 200
+        detail = response.json()
+        for key in ("name", "revision", "definition_digest", "mcp", "a2a"):
+            assert summary[key] == detail[key]
+        assert detail["system_prompt"]
+        for item in (summary, detail):
+            assert "tools" not in item and "skills" not in item

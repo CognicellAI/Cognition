@@ -1,19 +1,4 @@
-"""E2E Scenarios: AgentDefinition field wiring (Phase 3a — #22).
-
-As a builder defining agents via YAML or the REST API,
-I want all AgentDefinition fields (system_prompt, skills, config) to
-actually take effect at runtime,
-so that an agent definition alone is sufficient to configure how my
-agent behaves — without modifying server code.
-
-Business Value:
-- Per-agent system prompts take effect (previously only global default applied)
-- Per-agent skills are loaded (previously ignored)
-- Unrecognised agent names fall back gracefully to default
-- Two agents with different prompts produce different responses to the same message
-
-Run against: docker-compose environment at http://localhost:8000
-"""
+"""Agent selection, system prompts, and validation of removed inline fields."""
 
 from __future__ import annotations
 
@@ -113,12 +98,7 @@ class TestAgentSystemPrompt:
                 ),
             },
         )
-        # If agent API not available, skip
-        if create_resp.status_code == 404:
-            pytest.skip("POST /agents endpoint not available")
-        assert create_resp.status_code in (200, 201), (
-            f"Failed to register agent: {create_resp.status_code} {create_resp.text}"
-        )
+        assert create_resp.status_code == 201, create_resp.text
 
         try:
             session_id = await api_client.create_session(_unique("session"), agent_name=agent_name)
@@ -160,9 +140,7 @@ class TestAgentSystemPrompt:
                     "system_prompt": (f"Always start every reply with: {marker}"),
                 },
             )
-            if resp.status_code == 404:
-                pytest.skip("POST /agents endpoint not available")
-            assert resp.status_code in (200, 201)
+            assert resp.status_code == 201, resp.text
 
         try:
             session_a = await api_client.create_session(_unique(), agent_name=agent_a)
@@ -239,54 +217,14 @@ class TestAgentFallback:
 @pytest.mark.asyncio
 @pytest.mark.e2e
 class TestAgentSkills:
-    """Agent-owned skill bundles are loaded from the pinned definition."""
-
-    async def test_agent_with_skill_registered_completes_stream(
-        self, api_client: ScenarioTestClient
-    ) -> None:
-        """An Agent definition containing a skill bundle can still stream.
-
-        This is a smoke test: we don't verify the skill's content influenced
-        the response (that would require a real LLM + specific prompt), but we
-        do verify that having a skill reference doesn't break the session.
-        """
-        skill_name = _unique("skill")
-        agent_name = _unique("agent")
-
-        agent_resp = await api_client.post(
+    @pytest.mark.parametrize("field", ["skills", "tools"])
+    async def test_removed_inline_fields_rejected(self, api_client, field):
+        name = _unique("legacy")
+        value = [{"name": "review", "content": "# Review"}] if field == "skills" else ["ls"]
+        response = await api_client.post(
             "/agents",
-            json={
-                "name": agent_name,
-                "system_prompt": "You are a helpful assistant.",
-                "skills": [
-                    {
-                        "name": skill_name,
-                        "content": f"# {skill_name}\n\nThis is a test skill.",
-                        "files": {},
-                    }
-                ],
-            },
+            json={"name": name, "system_prompt": "Review changes.", field: value},
         )
-        if agent_resp.status_code == 404:
-            pytest.skip("POST /agents endpoint not available")
-        assert agent_resp.status_code in (200, 201)
-
-        try:
-            session_id = await api_client.create_session(_unique("session"), agent_name=agent_name)
-            try:
-                events = await _collect_events(api_client, session_id, "Say: ok")
-                done_events = [e for e in events if is_terminal_stream_event(e)]
-                error_events = [e for e in events if e.get("event") == "error"]
-
-                assert len(done_events) > 0 or len(error_events) > 0, (
-                    "Stream with skill-enabled agent never terminated"
-                )
-                # No hard error from skill loading
-                for err in error_events:
-                    assert "skill" not in err.get("message", "").lower(), (
-                        f"Skill-related error in stream: {err}"
-                    )
-            finally:
-                await api_client.delete(f"/sessions/{session_id}")
-        finally:
-            await api_client.delete(f"/agents/{agent_name}")
+        assert response.status_code == 422
+        assert field in str(response.json()["detail"])
+        assert (await api_client.get(f"/agents/{name}")).status_code == 404

@@ -142,7 +142,6 @@ class TestRuntimeDurability:
                     "You must call the ls tool exactly once before answering. "
                     "Do not answer from memory."
                 ),
-                "tools": ["ls"],
                 "temperature": 0,
             },
         )
